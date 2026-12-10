@@ -44,25 +44,10 @@ jobs:
       - name: Check TypeScript
         run: npm run lint
 
-      - name: Check API configuration
-        run: |
-          node --input-type=module <<'NODE'
-          const value = process.env.VITE_API_URL?.trim().replace(/\/+$/, '');
-          const url = value ? URL.parse(value) : null;
-          const isApiAddress = url && [url.origin, `${url.origin}/functions/v1/pubgmdb`].includes(value);
-
-          if (!isApiAddress || url.protocol !== 'https:') {
-            console.error('::error::Set the VITE_API_URL Actions variable to the deployed PUBGMDB Edge Function URL (https://<project-ref>.supabase.co/functions/v1/pubgmdb) or the HTTPS origin of an Express API deployment.');
-            process.exit(1);
-          }
-          NODE
-        env:
-          VITE_API_URL: ${{ vars.VITE_API_URL }}
-
       - name: Build static site
         run: npm run build:pages -- --base="/${GITHUB_REPOSITORY#*/}/"
         env:
-          VITE_API_URL: ${{ vars.VITE_API_URL }}
+          VITE_API_URL: https://ytjkzhnksslyfhtgjxaf.supabase.co/functions/v1/pubgmdb
 
       - name: Setup Pages
         uses: actions/configure-pages@v5
