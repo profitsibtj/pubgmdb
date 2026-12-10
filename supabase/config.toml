@@ -1,0 +1,6 @@
+project_id = "pubgmdb"
+
+[functions.pubgmdb]
+# The router checks PUBGMDB viewer and admin credentials.
+verify_jwt = false
+entrypoint = "./functions/pubgmdb/index.js"

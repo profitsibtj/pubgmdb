@@ -6,3 +6,5 @@ coverage/
 *.log
 .env*
 !.env.example
+supabase/.temp/
+supabase/functions/pubgmdb/index.js

@@ -47,11 +47,12 @@ jobs:
       - name: Check API configuration
         run: |
           node --input-type=module <<'NODE'
-          const value = process.env.VITE_API_URL;
+          const value = process.env.VITE_API_URL?.trim().replace(/\/+$/, '');
           const url = value ? URL.parse(value) : null;
+          const isApiAddress = url && [url.origin, `${url.origin}/functions/v1/pubgmdb`].includes(value);
 
-          if (!url || url.protocol !== 'https:' || url.origin !== value.replace(/\/$/, '')) {
-            console.error('::error::Set the VITE_API_URL Actions variable under Settings > Secrets and variables > Actions > Variables to the HTTPS origin of the PUBGMDB API (no path).');
+          if (!isApiAddress || url.protocol !== 'https:') {
+            console.error('::error::Set the VITE_API_URL Actions variable to the deployed PUBGMDB Edge Function URL (https://<project-ref>.supabase.co/functions/v1/pubgmdb) or the HTTPS origin of an Express API deployment.');
             process.exit(1);
           }
           NODE
