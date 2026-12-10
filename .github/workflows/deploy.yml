@@ -30,10 +30,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Set up Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v6
         with:
           node-version: '22'
           cache: 'npm'
@@ -44,10 +44,22 @@ jobs:
       - name: Check TypeScript
         run: npm run lint
 
-      - name: Build static site
+      - name: Check API configuration
         run: |
-          node -e 'const value = process.env.VITE_API_URL; const url = value && new URL(value); if (!url || url.protocol !== "https:" || url.origin !== value.replace(/\/$/, "")) { console.error("Set VITE_API_URL to the HTTPS origin of the PUBGMDB API."); process.exit(1) }'
-          npm run build:pages -- --base="/${GITHUB_REPOSITORY#*/}/"
+          node --input-type=module <<'NODE'
+          const value = process.env.VITE_API_URL;
+          const url = value ? URL.parse(value) : null;
+
+          if (!url || url.protocol !== 'https:' || url.origin !== value.replace(/\/$/, '')) {
+            console.error('::error::Set the VITE_API_URL Actions variable under Settings > Secrets and variables > Actions > Variables to the HTTPS origin of the PUBGMDB API (no path).');
+            process.exit(1);
+          }
+          NODE
+        env:
+          VITE_API_URL: ${{ vars.VITE_API_URL }}
+
+      - name: Build static site
+        run: npm run build:pages -- --base="/${GITHUB_REPOSITORY#*/}/"
         env:
           VITE_API_URL: ${{ vars.VITE_API_URL }}
 
