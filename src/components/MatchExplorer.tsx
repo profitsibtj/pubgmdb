@@ -1,6 +1,7 @@
 import React, { useState, useMemo, useEffect } from "react";
 import { Match, Team } from "../types";
 import { formatDateDMY } from "../utils";
+import { matchStageLabel } from "../tournamentStages";
 import {
   ChevronDown, ChevronUp, Search, Calendar, MapPin, Trash2, Edit2, Play, RefreshCw, Star
 } from "lucide-react";
@@ -113,7 +114,8 @@ export const MatchExplorer: React.FC<MatchExplorerProps> = ({
   };
 
   return (
-    <div className="space-y-6 font-mono text-xs animate-fadeIn">
+    <div className="space-y-4 font-mono text-xs animate-fadeIn">
+      <h2 className="dashboard-section-title">Match Results</h2>
       {/* SEARCH AND FILTERS */}
       <div className={`p-4 rounded-2xl flex flex-col md:flex-row gap-4 items-start md:items-center justify-between transition-all ${
         isDarkMode ? "bg-slate-900/50" : "bg-white border border-slate-200 shadow-sm"
@@ -122,7 +124,8 @@ export const MatchExplorer: React.FC<MatchExplorerProps> = ({
           <Search className="absolute left-3.5 top-2.5 w-4 h-4 text-slate-500" />
           <input
             type="text"
-            placeholder="Search Match Code or Team Name..."
+            placeholder="Search by match code or team"
+            aria-label="Search by match code or team"
             value={searchTerm}
             onChange={(e) => setSearchTerm(e.target.value)}
             className={`w-full pl-10 pr-4 py-2 text-xs font-mono rounded-xl border focus:outline-none focus:ring-1 focus:ring-amber-500 ${
@@ -135,6 +138,7 @@ export const MatchExplorer: React.FC<MatchExplorerProps> = ({
           <div className="flex items-center gap-1.5">
             <span className="text-slate-500 text-[10px] font-bold uppercase">Map:</span>
             <select
+              aria-label="Filter by map"
               value={selectedMap}
               onChange={(e) => setSelectedMap(e.target.value)}
               className={`p-2 rounded-lg border font-bold cursor-pointer ${
@@ -150,6 +154,7 @@ export const MatchExplorer: React.FC<MatchExplorerProps> = ({
           <div className="flex items-center gap-1.5">
             <span className="text-slate-500 text-[10px] font-bold uppercase">League:</span>
             <select
+              aria-label="Filter by league"
               value={selectedLeague}
               onChange={(e) => setSelectedLeague(e.target.value)}
               className={`p-2 rounded-lg border font-bold cursor-pointer ${
@@ -170,13 +175,13 @@ export const MatchExplorer: React.FC<MatchExplorerProps> = ({
           isDarkMode ? "bg-slate-900/40 border-slate-800" : "bg-white border-slate-200 shadow-sm"
         }`}>
           <RefreshCw className="w-8 h-8 text-amber-500 animate-spin" />
-          <span className="text-slate-500">Retrieving PUBGM match logs...</span>
+          <span className="text-slate-500" role="status">Loading match results…</span>
         </div>
       ) : filteredMatches.length === 0 ? (
         <div className={`text-center py-16 border rounded-2xl text-slate-500 ${
           isDarkMode ? "bg-slate-900/40 border-slate-800" : "bg-white border-slate-200"
         }`}>
-          No match records found.
+          No matching results found.
         </div>
       ) : (
         // Capped to roughly 25 collapsed match cards tall and scrolls internally past that,
@@ -233,6 +238,7 @@ export const MatchExplorer: React.FC<MatchExplorerProps> = ({
                         </span>
                         <span>•</span>
                         <span>Match: <strong>{match.gameNo.replace(/match\s*|round\s*/gi, "")}</strong></span>
+                        {match.stage && <span>{matchStageLabel(match.stage)}</span>}
                         {match.time && (
                           <>
                             <span>•</span>
@@ -377,18 +383,12 @@ export const MatchExplorer: React.FC<MatchExplorerProps> = ({
                         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
                           {/* Left Column (Teams 1 - 8) */}
                           <div className={`border rounded-xl overflow-hidden ${isDarkMode ? "bg-slate-950/20 border-slate-900" : "bg-white border-slate-200"}`}>
-                            <div className={`px-3 py-1.5 border-b font-mono text-[9px] font-bold uppercase tracking-wider ${isDarkMode ? "bg-slate-950/60 border-slate-900 text-slate-400" : "bg-slate-50 border-slate-200 text-slate-500"}`}>
-                              SQUAD 1 - 8
-                            </div>
                             <div className={`divide-y ${isDarkMode ? "divide-slate-900/50" : "divide-slate-100"}`}>
                               {leftTeams.map(renderTeamCard)}
                             </div>
                           </div>
                           {/* Right Column (Teams 9 - 16) */}
                           <div className={`border rounded-xl overflow-hidden ${isDarkMode ? "bg-slate-950/20 border-slate-900" : "bg-white border-slate-200"}`}>
-                            <div className={`px-3 py-1.5 border-b font-mono text-[9px] font-bold uppercase tracking-wider ${isDarkMode ? "bg-slate-950/60 border-slate-900 text-slate-400" : "bg-slate-50 border-slate-200 text-slate-500"}`}>
-                              SQUAD 9 - 16
-                            </div>
                             <div className={`divide-y ${isDarkMode ? "divide-slate-900/50" : "divide-slate-100"}`}>
                               {rightTeams.map(renderTeamCard)}
                             </div>

@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useMemo } from "react";
 import { ScheduleEntry, Match } from "../types";
-import { gmt7ToIso, isoToGmt7Parts, formatDateDMY } from "../utils";
+import { gmt7ToIso, formatDateDMY, getMatchScheduleKey } from "../utils";
+import { matchStageLabel } from "../tournamentStages";
 import {
   Trash2, Edit2, Clock, Radio, CheckCircle2, Play, CalendarClock, RefreshCw, Flag, ClipboardList, History, X, Users
 } from "lucide-react";
@@ -84,17 +85,15 @@ export const MatchSchedule: React.FC<MatchScheduleProps> = ({
   // into a Set once (keyed on the same normalized league + date pairing sameLeague() checks) so
   // this stays a single pass over matches instead of rescanning all of schedules per match.
   const matchesWithoutSchedule = useMemo(() => {
-    const scheduledKeys = new Set(
-      schedules.map(s => `${(s.league || "").trim().toLowerCase()}|${isoToGmt7Parts(s.scheduledAt)?.date || ""}`)
-    );
-    return matches.filter(m => !scheduledKeys.has(`${(m.league || "").trim().toLowerCase()}|${m.date || ""}`));
+    const scheduledKeys = new Set(schedules.map(getMatchScheduleKey));
+    return matches.filter(match => !scheduledKeys.has(getMatchScheduleKey(match)));
   }, [matches, schedules]);
 
   // "league|date" keys that have an actual Match result recorded - tells a Finished entry with
   // real results apart from one only flagged via "Mark as Finished" (no result ever entered), so
   // the latter can still offer "Enter Match Result" instead of a dead click with no explanation.
   const matchResultKeys = useMemo(() => {
-    return new Set(matches.filter(m => !m.isDailyStats).map(m => `${(m.league || "").trim().toLowerCase()}|${m.date || ""}`));
+    return new Set(matches.filter(match => !match.isDailyStats).map(getMatchScheduleKey));
   }, [matches]);
 
   const handleBackfillFromMatches = async () => {
@@ -106,6 +105,11 @@ export const MatchSchedule: React.FC<MatchScheduleProps> = ({
         await onSaveSchedule({
           league: m.league || "",
           matchCode: m.matchCode,
+          gameNo: m.gameNo,
+          stage: m.stage,
+          isGrandFinal: m.isGrandFinal,
+          isSurvivalStage: m.isSurvivalStage,
+          isLastChanceQualifier: m.isLastChanceQualifier,
           teams: m.teams.map(t => t.name),
           map: m.map,
           scheduledAt: scheduledAtIso,
@@ -154,7 +158,7 @@ export const MatchSchedule: React.FC<MatchScheduleProps> = ({
       <div className={`p-4 rounded-2xl flex flex-wrap items-center justify-between gap-3 transition-all ${
         isDarkMode ? "bg-slate-900/50" : "bg-white border border-slate-200 shadow-sm"
       }`}>
-        <h2 className={`text-sm font-extrabold uppercase tracking-tight flex items-center gap-2 ${isDarkMode ? "text-slate-100" : "text-slate-900"}`}>
+        <h2 className="dashboard-section-title flex items-center gap-2">
           <CalendarClock className="w-4 h-4 text-amber-500" />
           Match Schedule
         </h2>
@@ -166,26 +170,26 @@ export const MatchSchedule: React.FC<MatchScheduleProps> = ({
               <button
                 type="button"
                 onClick={() => setShowUnscheduledList(v => !v)}
-                title="Lihat daftar match mana aja yang masih kehitung belum ada jadwal"
+                title="Show matches without a schedule"
                 className="text-[9px] text-slate-500 uppercase font-bold whitespace-nowrap underline decoration-dotted cursor-pointer hover:text-amber-500"
               >
-                {matchesWithoutSchedule.length} match belum ada jadwal
+                {matchesWithoutSchedule.length} unscheduled matches
               </button>
               <input
                 type="time"
                 value={backfillTime}
                 onChange={(e) => setBackfillTime(e.target.value)}
-                title="Jam yang dipakai untuk semua jadwal yang di-backfill (tanggalnya ikut match masing-masing)"
+                title="Use this time with each match's original date"
                 className={`p-1 rounded-lg text-[10px] font-mono border focus:outline-none focus:ring-1 focus:ring-amber-500 ${isDarkMode ? "bg-slate-900 border-slate-800 text-slate-100" : "bg-white border-slate-300 text-slate-900"}`}
               />
               <button
                 type="button"
                 onClick={handleBackfillFromMatches}
                 disabled={isBackfilling}
-                title="Buat jadwal (status Finished) untuk semua match yang belum punya jadwal, pakai tanggal match masing-masing + jam di atas"
+                title="Create finished schedule entries using each match date and the selected time"
                 className="px-2.5 py-1 bg-amber-500 hover:bg-amber-400 disabled:opacity-50 disabled:cursor-not-allowed text-slate-950 font-bold text-[10px] rounded-lg uppercase cursor-pointer transition-all whitespace-nowrap"
               >
-                {isBackfilling ? "Membuat..." : "Buat Jadwal"}
+                {isBackfilling ? "Creating…" : "Create Schedules"}
               </button>
             </div>
           )}
@@ -197,7 +201,7 @@ export const MatchSchedule: React.FC<MatchScheduleProps> = ({
                 isDarkMode ? "bg-slate-950 hover:bg-slate-850 text-slate-400 border-slate-800" : "bg-slate-100 hover:bg-slate-200 text-slate-600 border-slate-200"
               }`}
             >
-              {showFinished ? "Hide" : "Show"} Finished ({finishedCount})
+              {showFinished ? "Hide" : "Show"} finished matches ({finishedCount})
             </button>
           )}
         </div>
@@ -209,7 +213,7 @@ export const MatchSchedule: React.FC<MatchScheduleProps> = ({
       {showUnscheduledList && matchesWithoutSchedule.length > 0 && (
         <div className={`p-4 rounded-2xl border space-y-2 ${isDarkMode ? "bg-slate-900/40 border-slate-800" : "bg-white border-slate-200"}`}>
           <p className="text-[9px] text-slate-500 uppercase font-bold tracking-wider">
-            Match tanpa jadwal (dicocokkan lewat league + tanggal - kalau match ini sebenarnya sudah ada jadwalnya, cek league/tanggalnya persis sama atau enggak):
+            Unscheduled matches. Check the league and date. For configured stages, the stage, lobby, match code, and game number must also match.
           </p>
           <div className="space-y-1 max-h-60 overflow-y-auto pr-1">
             {matchesWithoutSchedule.map((m, idx) => (
@@ -252,7 +256,7 @@ export const MatchSchedule: React.FC<MatchScheduleProps> = ({
             const start = new Date(startMs);
             const validStart = startMs > 0;
 
-            const hasMatchResult = matchResultKeys.has(`${(s.league || "").trim().toLowerCase()}|${isoToGmt7Parts(s.scheduledAt)?.date || ""}`);
+            const hasMatchResult = matchResultKeys.has(getMatchScheduleKey(s));
             const isViewable = status === "finished" && hasMatchResult && !!onViewMatch;
             const hasLineup = status !== "finished" && (s.teams || []).length > 0;
             const isClickable = isViewable || hasLineup;
@@ -284,7 +288,7 @@ export const MatchSchedule: React.FC<MatchScheduleProps> = ({
                     </div>
                     <div className="flex flex-wrap items-center gap-x-3 gap-y-1 mt-1.5 text-[10px] text-slate-500">
                       {validStart && (
-                        <span>{start.toLocaleString(undefined, { weekday: "short", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false })}</span>
+                        <span>{start.toLocaleString("en-GB", { weekday: "short", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false })}</span>
                       )}
                       {s.map && (
                         <>
@@ -324,6 +328,7 @@ export const MatchSchedule: React.FC<MatchScheduleProps> = ({
                         ) : (
                           <span className="text-red-400 normal-case font-semibold">· No result entered yet</span>
                         )}
+                        {s.stage && <span>{matchStageLabel(s.stage)}</span>}
                       </div>
                     )}
                   </div>
@@ -332,7 +337,7 @@ export const MatchSchedule: React.FC<MatchScheduleProps> = ({
                 {/* Actions Row */}
                 <div
                   onClick={(e) => e.stopPropagation()}
-                  className={`flex items-center justify-between gap-2 pt-2 border-t ${isDarkMode ? "border-slate-900/60" : "border-slate-100"}`}
+                  className={`flex flex-wrap items-center justify-between gap-2 pt-2 border-t ${isDarkMode ? "border-slate-900/60" : "border-slate-100"}`}
                 >
                   <div>
                     {s.liveLink && status !== "finished" && (
@@ -351,7 +356,7 @@ export const MatchSchedule: React.FC<MatchScheduleProps> = ({
                   </div>
 
                   {actionPasswordVerified && (
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
                       {(status !== "finished" || !hasMatchResult) && onEnterResults && (
                         <button
                           type="button"
@@ -381,6 +386,7 @@ export const MatchSchedule: React.FC<MatchScheduleProps> = ({
                         <button
                           type="button"
                           onClick={() => onEditSchedule(s)}
+                          aria-label="Edit schedule"
                           className={`p-1.5 rounded-lg border cursor-pointer transition-all ${
                             isDarkMode ? "bg-slate-950 hover:bg-slate-850 text-slate-300 border-slate-800" : "bg-white hover:bg-slate-100 text-slate-600 border-slate-200"
                           }`}

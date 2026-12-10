@@ -35,19 +35,21 @@ jobs:
       - name: Set up Node
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
           cache: 'npm'
 
       - name: Install dependencies
-        run: npm install
+        run: npm ci
+
+      - name: Check TypeScript
+        run: npm run lint
 
       - name: Build static site
-        run: npm run build:pages -- --base=/${{ github.event.repository.name }}/
+        run: |
+          node -e 'const value = process.env.VITE_API_URL; const url = value && new URL(value); if (!url || url.protocol !== "https:" || url.origin !== value.replace(/\/$/, "")) { console.error("Set VITE_API_URL to the HTTPS origin of the PUBGMDB API."); process.exit(1) }'
+          npm run build:pages -- --base="/${GITHUB_REPOSITORY#*/}/"
         env:
-          VITE_ACCESS_PASSWORD: ${{ secrets.VITE_ACCESS_PASSWORD }}
-          VITE_ACTION_PASSWORD: ${{ secrets.VITE_ACTION_PASSWORD }}
-          VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
-          VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
+          VITE_API_URL: ${{ vars.VITE_API_URL }}
 
       - name: Setup Pages
         uses: actions/configure-pages@v5

@@ -1,6 +1,7 @@
 import React, { useState, useMemo } from "react";
 import { Match } from "../types";
 import { calculateLeagueRankStandings, getTournamentTeamList, getTeamGroupMap, canonicalizeTeamName, formatDateDMY, getMatchWeekLabel, parseMatchCodeDayLabel } from "../utils";
+import { qualificationRangeLabel, type TournamentStage } from "../tournamentStages";
 import {
   Trophy, Star, Calendar, Search, BarChart2
 } from "lucide-react";
@@ -47,12 +48,36 @@ export const TournamentStandings: React.FC<TournamentStandingsProps> = ({ matche
   // explicitly tagged as Grand Final. All views stay non-overlapping within the same league so one
   // stage never skews another's table.
   const [viewMode, setViewMode] = useState<"overall" | "league" | "survival" | "lcq" | "final">("overall");
+  const [selectedStageId, setSelectedStageId] = useState("");
+  const [selectedLobbyId, setSelectedLobbyId] = useState("");
 
-  const matchesStageMatch = (match: Match): boolean => {
+  const matchesStageMatch = React.useCallback((match: Match): boolean => {
+    if (selectedStageId) {
+      return match.stage?.stageId === selectedStageId && (!selectedLobbyId || match.stage.lobbyId === selectedLobbyId);
+    }
     if (viewMode === "final") return !!match.isGrandFinal;
     if (viewMode === "survival") return !!match.isSurvivalStage;
     if (viewMode === "lcq") return !!match.isLastChanceQualifier;
-    return !match.isGrandFinal && !match.isSurvivalStage && !match.isLastChanceQualifier;
+    return !match.stage && !match.isGrandFinal && !match.isSurvivalStage && !match.isLastChanceQualifier;
+  }, [viewMode, selectedStageId, selectedLobbyId]);
+
+  const stageOptions = useMemo(() => {
+    const stages = new Map<string, { name: string; lobbies: Map<string, string> }>();
+    matches.forEach(match => {
+      if (match.league !== selectedTournament || !match.stage) return;
+      const { stageId, stageName, lobbyId, lobbyName } = match.stage;
+      const stage = stages.get(stageId) ?? { name: stageName, lobbies: new Map<string, string>() };
+      stage.lobbies.set(lobbyId, lobbyName);
+      stages.set(stageId, stage);
+    });
+    return stages;
+  }, [matches, selectedTournament]);
+  const selectedStage = stageOptions.get(selectedStageId);
+
+  const selectLegacyView = (mode: typeof viewMode) => {
+    setSelectedStageId("");
+    setSelectedLobbyId("");
+    setViewMode(mode);
   };
 
   // Helper to build a unique Week+Day identifier for a match, e.g. matchCode "W2D3" -> "Week 2 - Day 3".
@@ -60,22 +85,7 @@ export const TournamentStandings: React.FC<TournamentStandingsProps> = ({ matche
     return parseMatchCodeDayLabel(match.matchCode) || (match.date ? formatDateDMY(match.date) : "Unknown Day");
   };
 
-  // Load tournament presets to read the configured tiebreakers
-  const tournamentPresets = useMemo(() => {
-    if (tournaments && tournaments.length > 0) {
-      return tournaments;
-    }
-    const stored = localStorage.getItem("tournaments_list_v4");
-    if (stored) {
-      try {
-        return JSON.parse(stored);
-      } catch (e) {
-        console.error("Failed to parse tournaments in standings", e);
-      }
-    }
-    return [];
-  }, [tournaments, matches]);
-
+  const tournamentPresets = tournaments ?? [];
   // The tournament an admin has manually marked "highlighted" (Add New Match Data > Tournament
   // Settings), if any - used to auto-select & badge it below instead of defaulting to whichever
   // league happens to be first.
@@ -88,6 +98,20 @@ export const TournamentStandings: React.FC<TournamentStandingsProps> = ({ matche
     if (!selectedTournament) return null;
     return tournamentPresets.find((t: any) => t.name === selectedTournament || t.id === selectedTournament);
   }, [selectedTournament, tournamentPresets]);
+  const configuredStages: TournamentStage[] = currentPreset?.stages ?? [];
+  const configuredStage = configuredStages.find(stage => stage.id === selectedStageId);
+  const qualification = configuredStage?.qualification;
+  const qualificationRanges = [...(qualification?.ranges ?? [])].sort((a, b) => a.from - b.from);
+  const fullRanking = selectedMapFilter === "ALL" && selectedWeekFilter === "ALL" &&
+    selectedDayFilter === "ALL" && selectedGroupFilter === "ALL";
+  const hasMultipleGroups = (selectedStage?.lobbies.size ?? 0) > 1;
+  const qualificationScopeFits = !hasMultipleGroups || Boolean(selectedLobbyId) === !!qualification?.perGroup;
+  const showQualification = qualificationRanges.length > 0 && fullRanking && qualificationScopeFits;
+  const onlyGroupId = selectedStage?.lobbies.keys().next().value;
+  const groupId = selectedLobbyId || onlyGroupId;
+  const qualificationConfirmed = qualification?.perGroup && (configuredStage?.lobbies.length ?? 0) > 1
+    ? !!groupId && qualification.confirmedLobbyIds?.includes(groupId)
+    : !!qualification?.confirmed;
 
   const activeTiebreaker = currentPreset?.tiebreaker || "WWCD-PlacementPoint-Kill";
 
@@ -121,7 +145,8 @@ export const TournamentStandings: React.FC<TournamentStandingsProps> = ({ matche
       selectedTournament,
       currentPreset.leagueRankPointsTable || [],
       activeTiebreaker,
-      canonicalizeTeam
+      canonicalizeTeam,
+      currentPreset.leagueRankStageId
     );
   }, [matches, selectedTournament, currentPreset, activeTiebreaker, canonicalizeTeam]);
 
@@ -170,7 +195,7 @@ export const TournamentStandings: React.FC<TournamentStandingsProps> = ({ matche
       const nb = parseInt(b.replace(/\D/g, ""), 10);
       return na - nb;
     })];
-  }, [matches, selectedTournament, viewMode]);
+  }, [matches, selectedTournament, matchesStageMatch]);
 
   // Extract unique days/dates for filtering inside tournament, scoped to the selected week (if any)
   const daysList = useMemo(() => {
@@ -198,7 +223,7 @@ export const TournamentStandings: React.FC<TournamentStandingsProps> = ({ matche
       if (dayA !== dayB) return dayA - dayB;
       return a.localeCompare(b);
     })];
-  }, [matches, selectedTournament, selectedWeekFilter, viewMode]);
+  }, [matches, selectedTournament, selectedWeekFilter, matchesStageMatch]);
 
   // If tournament changes, reset all filters and selected team detail
   React.useEffect(() => {
@@ -207,6 +232,14 @@ export const TournamentStandings: React.FC<TournamentStandingsProps> = ({ matche
     setSelectedDayFilter("ALL");
     setSelectedGroupFilter("ALL");
     setSelectedTeamDetail(null);
+    const tournamentResults = matches.filter(match => !match.isDailyStats && match.league === selectedTournament);
+    if (!tournamentResults.some(match => !match.stage && !match.isGrandFinal && !match.isSurvivalStage && !match.isLastChanceQualifier)) {
+      const firstStage = tournamentResults.find(match => match.stage)?.stage;
+      setSelectedStageId(firstStage?.stageId ?? "");
+    } else {
+      setSelectedStageId("");
+    }
+    setSelectedLobbyId("");
   }, [selectedTournament]);
 
   // Switching between Overall/Final resets week+day+group filters since the available options differ per stage
@@ -214,7 +247,7 @@ export const TournamentStandings: React.FC<TournamentStandingsProps> = ({ matche
     setSelectedWeekFilter("ALL");
     setSelectedDayFilter("ALL");
     setSelectedGroupFilter("ALL");
-  }, [viewMode]);
+  }, [viewMode, selectedStageId, selectedLobbyId]);
 
   // Calculate Standings
   const standings = useMemo(() => {
@@ -349,7 +382,7 @@ export const TournamentStandings: React.FC<TournamentStandingsProps> = ({ matche
       // 5. Matches Played Ascending
       return a.matchesPlayed - b.matchesPlayed;
     });
-  }, [matches, selectedTournament, selectedMapFilter, selectedWeekFilter, selectedDayFilter, selectedGroupFilter, viewMode, activeTiebreaker, canonicalizeTeam, teamGroupMap]);
+  }, [matches, selectedTournament, selectedMapFilter, selectedWeekFilter, selectedDayFilter, selectedGroupFilter, viewMode, activeTiebreaker, canonicalizeTeam, teamGroupMap, matchesStageMatch]);
 
   // Filter standings by search term (if user searches for a specific team)
   const filteredStandings = useMemo(() => {
@@ -358,6 +391,7 @@ export const TournamentStandings: React.FC<TournamentStandingsProps> = ({ matche
     }
     return standings.filter(s => s.name.toLowerCase().includes(teamSearchTerm.toLowerCase()));
   }, [standings, teamSearchTerm]);
+  const rankByTeam = useMemo(() => new Map<string, number>(standings.map((team, index) => [team.name, index + 1])), [standings]);
 
   // Selected team's detailed log
   const activeTeamDetail = useMemo(() => {
@@ -517,6 +551,7 @@ export const TournamentStandings: React.FC<TournamentStandingsProps> = ({ matche
   }, [currentPreset, grandFinalGameKeys, grandFinalMatchesAll, canonicalizeTeam]);
 
   const championTeamName = useMemo(() => {
+    if (selectedStageId) return null;
     // Survival Stage and Last Chance Qualifier have no single "winner" - a group of teams advance
     // instead (see the "Advancing" highlight below), so neither ever gets a champion crown.
     if (viewMode === "league" || viewMode === "survival" || viewMode === "lcq") return null;
@@ -536,7 +571,7 @@ export const TournamentStandings: React.FC<TournamentStandingsProps> = ({ matche
     const top = standings[0];
     if (top && top.wwcdCount > 0) return top.name;
     return null;
-  }, [standings, viewMode, hasGrandFinalMatches, smashRuleState, currentPreset]);
+  }, [standings, viewMode, hasGrandFinalMatches, smashRuleState, currentPreset, selectedStageId]);
 
   return (
     <div className="space-y-8 font-mono text-xs animate-fadeIn">
@@ -556,7 +591,7 @@ export const TournamentStandings: React.FC<TournamentStandingsProps> = ({ matche
                 </div>
                 <div>
                   <h3 className={`font-bold font-display text-base uppercase tracking-tight flex items-center gap-2 ${isDarkMode ? "text-slate-100" : "text-slate-900"}`}>
-                    {viewMode === "final" ? "Grand Final Standings" : viewMode === "survival" ? "Survival Stage Standings" : viewMode === "lcq" ? "Last Chance Qualifier Standings" : "Overall League Standings"}
+                    {selectedStage ? `${selectedStage.name} Standings` : viewMode === "final" ? "Grand Final Standings" : viewMode === "survival" ? "Survival Stage Standings" : viewMode === "lcq" ? "Last Chance Qualifier Standings" : "Overall League Standings"}
                     {selectedTournament && selectedTournament === activeTournamentName && (
                       <span className="px-2 py-0.5 rounded-full bg-amber-500/10 border border-amber-500/30 text-amber-500 text-[9px] font-black uppercase tracking-wider">
                         ★ Highlighted
@@ -587,11 +622,33 @@ export const TournamentStandings: React.FC<TournamentStandingsProps> = ({ matche
               </div>
             </div>
 
-            {/* Overall vs Grand Final toggle */}
-            <div className="flex gap-2 mb-4">
+            {stageOptions.size > 0 && (
+              <div className="match-stage-picker mb-4">
+                <label>Stage
+                  <select aria-label="Stage" value={selectedStageId} onChange={event => {
+                    setSelectedStageId(event.target.value);
+                    setSelectedLobbyId("");
+                    setViewMode("overall");
+                  }}>
+                    <option value="">Default standings views</option>
+                    {[...stageOptions].map(([id, stage]) => <option key={id} value={id}>{stage.name}</option>)}
+                  </select>
+                </label>
+                {selectedStage && selectedStage.lobbies.size > 1 && (
+                  <label>Group
+                    <select aria-label="Lobby" value={selectedLobbyId} onChange={event => setSelectedLobbyId(event.target.value)}>
+                      <option value="">All groups</option>
+                      {[...selectedStage.lobbies].map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+                    </select>
+                  </label>
+                )}
+              </div>
+            )}
+            {!selectedStageId && (
+            <div className="flex flex-wrap gap-2 mb-4">
               <button
                 type="button"
-                onClick={() => setViewMode("overall")}
+                onClick={() => selectLegacyView("overall")}
                 className={`px-4 py-1.5 rounded-xl text-[10px] font-black font-mono uppercase tracking-wider transition-all cursor-pointer border ${
                   viewMode === "overall"
                     ? "bg-amber-500 text-slate-950 border-amber-500"
@@ -603,7 +660,7 @@ export const TournamentStandings: React.FC<TournamentStandingsProps> = ({ matche
               {currentPreset?.leagueRankPointsEnabled && (
                 <button
                   type="button"
-                  onClick={() => setViewMode("league")}
+                  onClick={() => selectLegacyView("league")}
                   className={`px-4 py-1.5 rounded-xl text-[10px] font-black font-mono uppercase tracking-wider transition-all cursor-pointer border ${
                     viewMode === "league"
                       ? "bg-amber-500 text-slate-950 border-amber-500"
@@ -616,7 +673,7 @@ export const TournamentStandings: React.FC<TournamentStandingsProps> = ({ matche
               {hasSurvivalStageMatches && (
                 <button
                   type="button"
-                  onClick={() => setViewMode("survival")}
+                    onClick={() => selectLegacyView("survival")}
                   className={`px-4 py-1.5 rounded-xl text-[10px] font-black font-mono uppercase tracking-wider transition-all cursor-pointer border ${
                     viewMode === "survival"
                       ? "bg-teal-500 text-slate-950 border-teal-500"
@@ -629,7 +686,7 @@ export const TournamentStandings: React.FC<TournamentStandingsProps> = ({ matche
               {hasLastChanceQualifierMatches && (
                 <button
                   type="button"
-                  onClick={() => setViewMode("lcq")}
+                    onClick={() => selectLegacyView("lcq")}
                   className={`px-4 py-1.5 rounded-xl text-[10px] font-black font-mono uppercase tracking-wider transition-all cursor-pointer border ${
                     viewMode === "lcq"
                       ? "bg-indigo-500 text-slate-950 border-indigo-500"
@@ -641,7 +698,7 @@ export const TournamentStandings: React.FC<TournamentStandingsProps> = ({ matche
               )}
               <button
                 type="button"
-                onClick={() => setViewMode("final")}
+                onClick={() => selectLegacyView("final")}
                 className={`px-4 py-1.5 rounded-xl text-[10px] font-black font-mono uppercase tracking-wider transition-all cursor-pointer border ${
                   viewMode === "final"
                     ? "bg-amber-500 text-slate-950 border-amber-500"
@@ -651,6 +708,7 @@ export const TournamentStandings: React.FC<TournamentStandingsProps> = ({ matche
                 Grand Final
               </button>
             </div>
+            )}
 
             {/* Smash Rule status - Grand Final's Match Point target, and whether/who has smashed */}
             {viewMode === "final" && smashRuleState && (
@@ -739,7 +797,7 @@ export const TournamentStandings: React.FC<TournamentStandingsProps> = ({ matche
                 </div>
               )}
 
-              {viewMode !== "league" && groupsList.length > 0 && (
+              {viewMode !== "league" && !selectedStageId && groupsList.length > 0 && (
                 <div className="flex items-center gap-1.5">
                   <span className="text-slate-500 text-[9px] font-bold uppercase shrink-0">Filter Group:</span>
                   <select
@@ -792,6 +850,24 @@ export const TournamentStandings: React.FC<TournamentStandingsProps> = ({ matche
             </div>
 
             {/* Standings Table */}
+            {qualificationRanges.length > 0 && (
+              <section className="qualification-legend" aria-label="Qualification positions">
+                <strong>Qualification <span>{showQualification && (qualificationConfirmed ? "· Confirmed" : "· Provisional")}</span></strong>
+                {showQualification ? (
+                  <div className="entry-lineup-actions">
+                    {qualificationRanges.map(range => (
+                      <span key={range.from} className="qualification-tag" data-outcome={range.outcome}>
+                        #{range.from}{range.to > range.from ? `–${range.to}` : ""} · {qualificationRangeLabel(range, configuredStages)}
+                      </span>
+                    ))}
+                  </div>
+                ) : (
+                  <p>{!qualificationScopeFits
+                    ? qualification?.perGroup ? "Select a group to see its qualification positions." : "Select all groups to see stage qualification positions."
+                    : "Clear map and date filters to see qualification positions."}</p>
+                )}
+              </section>
+            )}
             {viewMode === "league" ? (
               leagueRankStandings.length === 0 ? (
                 <div className={`text-center py-12 border border-dashed rounded-2xl text-slate-500 ${isDarkMode ? "border-slate-850 bg-slate-950/20" : "border-slate-200"}`}>
@@ -877,15 +953,16 @@ export const TournamentStandings: React.FC<TournamentStandingsProps> = ({ matche
                       <th className="py-3 px-4 text-center w-24">Placement</th>
                       <th className="py-3 px-4 text-center w-24">Elims</th>
                       {viewMode === "final" && (
-                        <th className="py-3 px-4 text-center w-24 text-teal-400">Bonus</th>
+                        <th className="py-3 px-4 text-center w-24 text-teal-400">Grand Finals Starting Bonus</th>
                       )}
                       <th className="py-3 px-4 text-center text-amber-500 bg-amber-500/5 font-black w-24">TOTAL</th>
                     </tr>
                   </thead>
                   <tbody className={`divide-y ${isDarkMode ? "divide-slate-850/30" : "divide-slate-100"}`}>
                     {filteredStandings.map((team, idx) => {
-                      const rank = idx + 1;
+                      const rank = rankByTeam.get(team.name) ?? idx + 1;
                       const isSelected = selectedTeamDetail === team.name;
+                      const range = showQualification ? qualificationRanges.find(range => rank >= range.from && rank <= range.to) : undefined;
  
                       return (
                         <tr 
@@ -915,15 +992,20 @@ export const TournamentStandings: React.FC<TournamentStandingsProps> = ({ matche
                           <td className="py-3 px-4 font-bold uppercase tracking-tight">
                             <span className="flex items-center gap-1.5 flex-wrap">
                               {team.name}
+                              {range && (
+                                <span className="qualification-tag" data-outcome={range.outcome}>
+                                  {qualificationRangeLabel(range, configuredStages)}
+                                </span>
+                              )}
                               {team.name === championTeamName && (
                                 <Star className="w-3.5 h-3.5 fill-amber-500 text-amber-500" />
                               )}
-                              {viewMode === "survival" && !!currentPreset?.survivalStageAdvanceCount && rank <= currentPreset.survivalStageAdvanceCount && (
+                              {fullRanking && viewMode === "survival" && !!currentPreset?.survivalStageAdvanceCount && rank <= currentPreset.survivalStageAdvanceCount && (
                                 <span className="px-1.5 py-0.5 rounded bg-teal-500/10 border border-teal-500/30 text-teal-400 text-[8px] font-black uppercase tracking-wider whitespace-nowrap">
                                   ✅ Advancing
                                 </span>
                               )}
-                              {viewMode === "lcq" && !!currentPreset?.lastChanceQualifierAdvanceCount && rank <= currentPreset.lastChanceQualifierAdvanceCount && (
+                              {fullRanking && viewMode === "lcq" && !!currentPreset?.lastChanceQualifierAdvanceCount && rank <= currentPreset.lastChanceQualifierAdvanceCount && (
                                 <span className="px-1.5 py-0.5 rounded bg-indigo-500/10 border border-indigo-500/30 text-indigo-400 text-[8px] font-black uppercase tracking-wider whitespace-nowrap">
                                   ✅ Advancing
                                 </span>

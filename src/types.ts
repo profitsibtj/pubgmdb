@@ -1,5 +1,8 @@
+import type { MatchStage, PlayerStatsPeriod } from "./tournamentStages";
+
 export interface Player {
   name: string;
+  careerId?: string;
   role: string; // "Player" | "Coach" | "Analis"
   weapon?: string; // Primary weapon used (e.g. M416, SLR, DBS)
   elims: number; // Kills / Eliminations
@@ -33,13 +36,14 @@ export interface Team {
   placement: number; // 1 to 16
   placementPoints: number; // Points from rank (e.g. 1st = 10, 2nd = 6, 3rd = 5...)
   eliminationPoints: number; // Team total kills
-  bonusPoints?: number; // Optional situational bonus/starting points (16-team lobbies only), added on top of placement + kills
+  bonusPoints?: number; // Per-match adjustment retained for historical results.
   totalPoints: number; // placementPoints + eliminationPoints + bonusPoints
   wwcd: boolean; // Winner Winner Chicken Dinner
   players: Player[];
 }
 
 export interface ScheduleEntry {
+  stage?: MatchStage;
   id?: string;
   league?: string; // e.g. PMSL, PMGC, PMCO
   matchCode: string; // e.g. "Week 1 Day 1" or "Grand Final"
@@ -61,6 +65,7 @@ export interface ScheduleEntry {
 }
 
 export interface Match {
+  stage?: MatchStage;
   id?: string;
   date: string;
   time?: string; // "HH:MM" - the actual time this game was played, optional
@@ -87,21 +92,13 @@ export interface Match {
 // A single Player Input Panel entry (a day, a week, or a whole-tournament catch-all) of aggregated
 // player stats for a league - stored in its own `daily_stats` table, separate from real match
 // results in `matches`.
-export interface DailyStatsEntry {
+export interface DailyStatsEntry extends PlayerStatsPeriod {
   id?: string;
   league?: string;
   matchCode: string; // e.g. DAILY_W1, DAILY_TOURNAMENT, DAILY_20260415
   date: string; // a week label, "Sepanjang Turnamen", or a calendar date, depending on granularity
   teams: Team[];
   customColumns?: CustomColumn[];
-  // Which stage this day/week/tournament-wide record's stats were tracked for - same three flags
-  // as Match, so Player Stats can filter/aggregate them separately (e.g. "Grand Final MVP" vs the
-  // regular Group Stage numbers) instead of always lumping every period together. All false/unset
-  // means Group Stage - the default and by far the most common case, so it's left unmarked rather
-  // than requiring every existing and new Group Stage record to explicitly say so.
-  isGrandFinal?: boolean;
-  isSurvivalStage?: boolean;
-  isLastChanceQualifier?: boolean;
   createdAt?: string;
   updatedAt?: string;
 }

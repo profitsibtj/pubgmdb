@@ -1,7 +1,9 @@
 import express from "express";
 import path from "path";
 import { createServer as createViteServer } from "vite";
+import { newRosterPlayers, rosterImportLeague, rosterLeagueFilter } from "./src/rosterImport";
 import dotenv from "dotenv";
+import { calculatePlacementPoints } from "./src/utils";
 import { getSupabase } from "./src/supabaseClient.ts";
 
 // Helper mappings for Supabase (snake_case columns to camelCase frontend)
@@ -19,6 +21,7 @@ const mapMatchFromDb = (row: any) => {
     patch: row.patch || "",
     liveLink: row.live_link || "",
     teams: row.teams || [],
+    stage: row.stage_context ?? undefined,
     isGrandFinal: !!row.is_grand_final,
     isSurvivalStage: !!row.is_survival_stage,
     isLastChanceQualifier: !!row.is_last_chance_qualifier,
@@ -40,6 +43,7 @@ const mapMatchToDb = (data: any) => {
     patch: data.patch || null,
     live_link: data.liveLink || null,
     teams: data.teams || null,
+    ...(data.stage && { stage_context: data.stage }),
     is_grand_final: !!data.isGrandFinal,
     is_survival_stage: !!data.isSurvivalStage,
     is_last_chance_qualifier: !!data.isLastChanceQualifier,
@@ -54,6 +58,7 @@ const mapDailyStatsFromDb = (row: any) => {
   return {
     id: String(row.id),
     league: row.league || "",
+    stage: row.stage_context ?? undefined,
     matchCode: row.match_code || "",
     date: row.date || "",
     teams: row.teams || [],
@@ -69,6 +74,7 @@ const mapDailyStatsFromDb = (row: any) => {
 const mapDailyStatsToDb = (data: any) => {
   return {
     league: data.league || null,
+    ...(data.stage && { stage_context: data.stage }),
     match_code: data.matchCode || null,
     date: data.date || null,
     teams: data.teams || null,
@@ -87,6 +93,7 @@ const mapScheduleFromDb = (row: any) => {
     matchCode: row.match_code || "",
     gameNo: row.game_no || undefined,
     teams: row.teams || [],
+    stage: row.stage_context ?? undefined,
     map: row.map || "",
     scheduledAt: row.scheduled_at || "",
     liveLink: row.live_link || "",
@@ -104,6 +111,7 @@ const mapScheduleToDb = (data: any) => {
     match_code: data.matchCode || null,
     game_no: data.gameNo ? String(data.gameNo) : null,
     teams: data.teams || null,
+    ...(data.stage && { stage_context: data.stage }),
     map: data.map || null,
     scheduled_at: data.scheduledAt || null,
     live_link: data.liveLink || null,
@@ -123,6 +131,7 @@ const mapRosterFromDb = (row: any) => {
     team: row.team || "",
     league: row.league || "",
     previousNames: row.previous_names || [],
+    playerIdentity: row.player_identity || undefined,
     createdAt: row.created_at || "",
     updatedAt: row.updated_at || "",
   };
@@ -135,6 +144,7 @@ const mapRosterToDb = (player: any) => {
     team: player.team || null,
     league: player.league || null,
     previous_names: player.previousNames || [],
+    ...(player.playerIdentity && { player_identity: player.playerIdentity }),
   };
 };
 
@@ -146,11 +156,28 @@ const mapTournamentFromDb = (row: any) => {
   return { id: row.id, ...(row.data || {}) };
 };
 
-dotenv.config();
+dotenv.config({ quiet: true });
 
 const app = express();
 const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
+const bindHost = process.env.PUBGMDB_HOST || "0.0.0.0";
+const siteOrigin = process.env.PUBGMDB_APP_ORIGIN?.trim().replace(/\/+$/, "");
 
+app.use("/api", (req, res, next) => {
+  const origin = req.get("Origin");
+  res.vary("Origin");
+  res.set("Cache-Control", "no-store");
+  if (origin && origin === siteOrigin) {
+    res.set("Access-Control-Allow-Origin", origin);
+    res.set("Access-Control-Allow-Headers", "Authorization, Content-Type");
+    res.set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
+  }
+  if (req.method === "OPTIONS") {
+    res.sendStatus(origin && origin === siteOrigin ? 204 : 403);
+    return;
+  }
+  next();
+});
 app.use(express.json());
 
 // Credentials loaded dynamically from environment
@@ -158,7 +185,7 @@ const ACCESS_PASSWORD = process.env.ACCESS_PASSWORD;
 const ACTION_PASSWORD = process.env.ACTION_PASSWORD;
 
 if (!ACCESS_PASSWORD || !ACTION_PASSWORD) {
-  console.warn("⚠️ WARNING: ACCESS_PASSWORD and/or ACTION_PASSWORD are not set in environment variables! Please configure them via the Settings panel in AI Studio.");
+  console.warn("⚠️ WARNING: ACCESS_PASSWORD and/or ACTION_PASSWORD are not set in environment variables! Configure them on the API server.");
 }
 
 // Auth middleware for internal API calls
@@ -179,25 +206,12 @@ const checkAuth = (req: express.Request, res: express.Response, next: express.Ne
 
 // Auth middleware for administrative actions
 const checkAdminAuth = (req: express.Request, res: express.Response, next: express.NextFunction) => {
-  const authHeader = req.headers.authorization;
-  const queryToken = req.query.password as string;
-  const headerToken = req.headers["x-password"] as string;
-  const bodyToken = req.body?.password as string;
-  
-  const token = (authHeader ? authHeader.replace("Bearer ", "") : "") || queryToken || headerToken || bodyToken;
-
-  if (!token) {
-    res.status(401).json({ error: "Unauthorized: Missing Authorization Password" });
-    return;
-  }
-  const isValidAdmin = (!!ACTION_PASSWORD && token === ACTION_PASSWORD) || (!!ACCESS_PASSWORD && token === ACCESS_PASSWORD);
-  if (!isValidAdmin) {
-    res.status(401).json({ error: "Unauthorized: Invalid Action Password. Access restricted." });
+  if (!ACTION_PASSWORD || req.headers.authorization !== `Bearer ${ACTION_PASSWORD}`) {
+    res.status(401).json({ error: "Admin password required." });
     return;
   }
   next();
 };
-
 // Auth Endpoint
 app.post("/api/auth", (req, res) => {
   const { password } = req.body;
@@ -209,9 +223,9 @@ app.post("/api/auth", (req, res) => {
 });
 
 // Action Verification Endpoint
-app.post("/api/verify-action", (req, res) => {
+app.post("/api/verify-action", checkAuth, (req, res) => {
   const { password } = req.body;
-  if ((!!ACTION_PASSWORD && password === ACTION_PASSWORD) || (!!ACCESS_PASSWORD && password === ACCESS_PASSWORD)) {
+  if (ACTION_PASSWORD && password === ACTION_PASSWORD) {
     res.json({ success: true });
   } else {
     res.status(401).json({ success: false, error: "Incorrect password! Only admins with the action password are authorized for this." });
@@ -219,19 +233,6 @@ app.post("/api/verify-action", (req, res) => {
 });
 
 // Map standard PUBGM placement points system
-const calculatePlacementPoints = (placement: number): number => {
-  const p = Number(placement) || 0;
-  if (p === 1) return 10;
-  if (p === 2) return 6;
-  if (p === 3) return 5;
-  if (p === 4) return 4;
-  if (p === 5) return 3;
-  if (p === 6) return 2;
-  if (p === 7 || p === 8) return 1;
-  return 0;
-};
-
-// Format Match Data to compute percentages and totals dynamically
 const formatMatchData = (match: any) => {
   const teams = match.teams || [];
   const formattedTeams = teams.map((team: any) => {
@@ -239,8 +240,6 @@ const formatMatchData = (match: any) => {
     const teamTotalElims = players.length > 0
       ? players.reduce((sum: number, p: any) => sum + (Number(p.elims) || 0), 0)
       : (Number(team.eliminationPoints) || 0);
-    const teamTotalDamage = players.reduce((sum: number, p: any) => sum + (Number(p.damage) || 0), 0);
-
     const formattedPlayers = players.map((player: any) => {
       const elims = Number(player.elims) || 0;
       const damage = Number(player.damage) || 0;
@@ -251,9 +250,7 @@ const formatMatchData = (match: any) => {
         damage,
         knocks: Number(player.knocks) || 0,
         heals: Number(player.heals) || 0,
-        mvp: !!player.mvp,
-        elimsPercent: teamTotalElims > 0 ? Math.round((elims / teamTotalElims) * 1000) / 10 : 0,
-        dmgPercent: teamTotalDamage > 0 ? Math.round((damage / teamTotalDamage) * 1000) / 10 : 0
+        mvp: !!player.mvp
       };
     });
 
@@ -263,7 +260,7 @@ const formatMatchData = (match: any) => {
       placement,
       placementPoints: calculatePlacementPoints(placement),
       eliminationPoints: teamTotalElims,
-      totalPoints: calculatePlacementPoints(placement) + teamTotalElims,
+      totalPoints: calculatePlacementPoints(placement) + teamTotalElims + (Number(team.bonusPoints) || 0),
       wwcd: placement === 1,
       players: formattedPlayers
     };
@@ -321,7 +318,7 @@ const sortMatches = (matchesList: any[]) => {
 };
 
 // Matches Endpoints
-app.get("/api/matches", checkAuth, async (req, res) => {
+app.get("/api/matches", checkAuth, async (_req, res) => {
   try {
     const { data: rawMatches, error } = await getSupabase().from("matches").select("*");
     if (error) {
@@ -360,10 +357,6 @@ app.delete("/api/matches/:id", checkAdminAuth, async (req, res) => {
     const { error } = await getSupabase().from("matches").delete().eq("id", req.params.id);
     if (error) throw error;
     // Reclaim the ID if it was the highest one, so the next insert reuses it instead of leaving
-    // a permanent gap. Best-effort: an old database without this SQL function shouldn't fail the delete.
-    try {
-      await getSupabase().rpc("reset_matches_id_seq");
-    } catch (e) {}
     res.json({ success: true });
   } catch (error: any) {
     console.error("Error in DELETE /api/matches:", error);
@@ -386,7 +379,7 @@ app.put("/api/matches/:id", checkAdminAuth, async (req, res) => {
 });
 
 // Daily Stats Endpoints (Player Input Panel entries - separate table from real match results)
-app.get("/api/daily-stats", checkAuth, async (req, res) => {
+app.get("/api/daily-stats", checkAuth, async (_req, res) => {
   try {
     const { data: rawRows, error } = await getSupabase().from("daily_stats").select("*");
     if (error) {
@@ -438,10 +431,6 @@ app.delete("/api/daily-stats/:id", checkAdminAuth, async (req, res) => {
   try {
     const { error } = await getSupabase().from("daily_stats").delete().eq("id", req.params.id);
     if (error) throw error;
-    // Reclaim the ID if it was the highest one - see the matches delete route for the same reasoning.
-    try {
-      await getSupabase().rpc("reset_daily_stats_id_seq");
-    } catch (e) {}
     res.json({ success: true });
   } catch (error: any) {
     console.error("Error in DELETE /api/daily-stats:", error);
@@ -450,7 +439,7 @@ app.delete("/api/daily-stats/:id", checkAdminAuth, async (req, res) => {
 });
 
 // Schedule Endpoints
-app.get("/api/schedules", checkAuth, async (req, res) => {
+app.get("/api/schedules", checkAuth, async (_req, res) => {
   try {
     const { data: rawSchedules, error } = await getSupabase().from("schedules").select("*");
     if (error) {
@@ -500,10 +489,6 @@ app.delete("/api/schedules/:id", checkAdminAuth, async (req, res) => {
   try {
     const { error } = await getSupabase().from("schedules").delete().eq("id", req.params.id);
     if (error) throw error;
-    // Reclaim the ID if it was the highest one - see the matches delete route for the same reasoning.
-    try {
-      await getSupabase().rpc("reset_schedules_id_seq");
-    } catch (e) {}
     res.json({ success: true });
   } catch (error: any) {
     console.error("Error in DELETE /api/schedules:", error);
@@ -511,7 +496,7 @@ app.delete("/api/schedules/:id", checkAdminAuth, async (req, res) => {
   }
 });
 
-app.get("/api/roster", async (req, res) => {
+app.get("/api/roster", checkAuth, async (_req, res) => {
   try {
     const { data: rawRoster, error } = await getSupabase().from("roster").select("*");
     if (error) {
@@ -531,12 +516,20 @@ app.get("/api/roster", async (req, res) => {
   }
 });
 
-app.post("/api/roster", async (req, res) => {
+app.post("/api/roster", checkAdminAuth, async (req, res) => {
   try {
-    const { password, player } = req.body;
-    const isValidAdmin = (!!ACTION_PASSWORD && password === ACTION_PASSWORD) || (!!ACCESS_PASSWORD && password === ACCESS_PASSWORD);
-    if (!isValidAdmin) {
-      return res.status(401).json({ error: "Incorrect password! Only admins can edit the roster." });
+    const { player, players } = req.body;
+    if (Array.isArray(players)) {
+      const league = rosterImportLeague(players);
+      const roster = getSupabase().from("roster");
+      const { data, error } = await roster.select("*").ilike("league", rosterLeagueFilter(league));
+      if (error) throw error;
+      const additions = newRosterPlayers(players, data.map(mapRosterFromDb));
+      if (additions.length) {
+        const result = await roster.insert(additions.map(mapRosterToDb));
+        if (result.error) throw result.error;
+      }
+      return res.json({ success: true });
     }
 
     if (player.id) {
@@ -560,23 +553,10 @@ app.post("/api/roster", async (req, res) => {
   }
 });
 
-app.delete("/api/roster/:id", async (req, res) => {
+app.delete("/api/roster/:id", checkAdminAuth, async (req, res) => {
   try {
-    const authHeader = req.headers.authorization;
-    const authPass = authHeader ? authHeader.replace("Bearer ", "") : "";
-    const reqPassword = req.body.password || req.query.password || req.headers["x-password"] || authPass;
-
-    const isValidAdmin = (!!ACTION_PASSWORD && reqPassword === ACTION_PASSWORD) || (!!ACCESS_PASSWORD && reqPassword === ACCESS_PASSWORD);
-    if (!isValidAdmin) {
-      return res.status(401).json({ error: "Incorrect password! Only admins can delete from the roster." });
-    }
-
     const { error } = await getSupabase().from("roster").delete().eq("id", req.params.id);
     if (error) throw error;
-    // Reclaim the ID if it was the highest one - see the matches delete route for the same reasoning.
-    try {
-      await getSupabase().rpc("reset_roster_id_seq");
-    } catch (e) {}
     res.json({ success: true });
   } catch (error: any) {
     console.error("Error in DELETE /api/roster:", error);
@@ -588,7 +568,7 @@ app.delete("/api/roster/:id", async (req, res) => {
 // Reads are gated by the regular access password (every logged-in user needs
 // the shared tournament/group config); writes require the admin action
 // password, same as matches/roster.
-app.get("/api/tournaments", checkAuth, async (req, res) => {
+app.get("/api/tournaments", checkAuth, async (_req, res) => {
   try {
     const { data: rawTournaments, error } = await getSupabase().from("tournaments").select("*").order("created_at", { ascending: true });
     if (error) {
@@ -637,9 +617,30 @@ app.put("/api/tournaments", checkAdminAuth, async (req, res) => {
   }
 });
 
+app.post("/api/tournaments/:id/rename", checkAdminAuth, async (req, res) => {
+  const { previousName, nextName } = req.body;
+  if (typeof previousName !== "string" || typeof nextName !== "string" || !nextName.trim()) {
+    return res.status(400).json({ error: "Enter a tournament name." });
+  }
+  try {
+    const { error } = await getSupabase().rpc("rename_tournament", {
+      tournament_id: req.params.id, previous_name: previousName, next_name: nextName
+    });
+    if (error) throw error;
+    return res.json({ success: true });
+  } catch (error: any) {
+    const missing = error.code === "PGRST202" || error.code === "42883";
+    return res.status(missing ? 409 : 400).json({
+      error: missing ? "Run supabase_tournament_roster.sql in Supabase to enable tournament renaming." : error.message
+    });
+  }
+});
+
+app.use("/api", (_req, res) => res.status(404).json({ error: "API endpoint not found." }));
+
 // Setup Vite Dev server or Serve Static files
 async function startServer() {
-  if (process.env.NODE_ENV !== "production") {
+  if (process.env.NODE_ENV !== "production" && !process.argv.includes("--production")) {
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: "spa",
@@ -648,13 +649,14 @@ async function startServer() {
   } else {
     const distPath = path.join(process.cwd(), "dist");
     app.use(express.static(distPath));
-    app.get("*", (req, res) => {
+    app.use("/pubgmdb", express.static(distPath));
+    app.get("*", (_req, res) => {
       res.sendFile(path.join(distPath, "index.html"));
     });
   }
 
-  app.listen(PORT, "0.0.0.0", () => {
-    console.log(`Server running on http://0.0.0.0:${PORT}`);
+  app.listen(PORT, bindHost, () => {
+    console.log(`Server running on http://${bindHost}:${PORT}`);
   });
 }
 

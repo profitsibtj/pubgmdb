@@ -1,6 +1,7 @@
 import React, { useState, useMemo, useEffect } from "react";
 import { Match } from "../types";
-import { calculatePlacementPoints, matchRosterPlayer, canonicalCustomKey, looksLikeTimeValue, remapPlayerCustomKeys, getTeamGroupMap, buildGlobalTeamAliasMap, canonicalizeTeamAcrossTournaments, getDayLabelForDate } from "../utils";
+import { playerStatsPeriodCode, playerStatsStageKey, playerStatsStageLabel, playerStatsStageOptions, type PlayerStatsPeriod } from "../tournamentStages";
+import { calculatePlacementPoints, createPlayerIdentityResolver, canonicalCustomKey, looksLikeTimeValue, remapPlayerCustomKeys, getTeamGroupMap, buildGlobalTeamAliasMap, canonicalizeTeamAcrossTournaments, getDayLabelForDate } from "../utils";
 import { RosterPlayer } from "./RosterManager";
 import {
   Search, User, Award, Grid, List, Trash2, Lock, ShieldAlert, Pencil, Crown
@@ -47,12 +48,12 @@ interface PlayerStatsProps {
   isDarkMode: boolean;
   actionPasswordVerified?: boolean;
   verifyActionPassword?: (password: string) => Promise<boolean>;
-  onDeletePlayerStats?: (playerName: string, teamName?: string) => Promise<void>;
+  onDeletePlayerStats?: (playerName: string, teamName?: string, playerId?: string) => Promise<void>;
   tournaments?: any[];
   roster?: RosterPlayer[];
   // Deep-links into the Player Input Panel to fix an already-posted record (all player stats
   // here originate from that panel's daily/weekly/tournament-wide stats entries).
-  onEditPlayerRecord?: (league: string, period: { date?: string; week?: string; tournamentWide?: boolean; isGrandFinal?: boolean; isSurvivalStage?: boolean; isLastChanceQualifier?: boolean }) => void;
+  onEditPlayerRecord?: (league: string, period: PlayerStatsPeriod) => void;
 }
 
 interface MvpAspect {
@@ -80,10 +81,7 @@ export const PlayerStats: React.FC<PlayerStatsProps> = ({
   // period at once, which turned into an unreadably wide table for a league with many periods
   // recorded (e.g. PMPL ID's many daily records).
   const [periodFilter, setPeriodFilter] = useState<string>("ALL");
-  // Which stage this Daily Stats data was tagged under in Player Input Panel (see its own "Match
-  // Stage" bar) - "group" is the default/most common case (every record saved before stages
-  // existed reads as Group Stage too, since it's just the absence of the other three flags).
-  const [selectedStage, setSelectedStage] = useState<"group" | "survival" | "lcq" | "final">("group");
+  const [selectedStage, setSelectedStage] = useState("");
   // Defaults to Total Kills so viewers land on the most-watched stat immediately, without having
   // to touch the Sort By dropdown themselves - still freely changeable from there afterward.
   const [sortBy, setSortBy] = useState<string>("elims");
@@ -110,7 +108,7 @@ export const PlayerStats: React.FC<PlayerStatsProps> = ({
   const [editPickerModal, setEditPickerModal] = useState<{
     isOpen: boolean;
     playerName: string;
-    records: { league: string; date?: string; week?: string; tournamentWide?: boolean; isGrandFinal?: boolean; isSurvivalStage?: boolean; isLastChanceQualifier?: boolean; label: string }[];
+    records: (PlayerStatsPeriod & { league: string; label: string })[];
   }>({ isOpen: false, playerName: "", records: [] });
 
   // Reset selected team/group/period whenever selected league changes - the available periods and
@@ -126,43 +124,15 @@ export const PlayerStats: React.FC<PlayerStatsProps> = ({
   // have the same "Group A/B/.../E" breakdown Group Stage does, and switching stage means an
   // entirely different set of periods (days/weeks) is available too.
   useEffect(() => {
+    setSelectedTeam("ALL");
     setSelectedGroup("ALL");
     setPeriodFilter("ALL");
   }, [selectedStage]);
 
-  // Extract unique competitions list synced with tournament presets in input match log & matches
-  const uniqueLeagues = useMemo(() => {
-    const leaguesSet = new Set<string>();
-    
-    // First retrieve all tournaments configured in the "Input Match Log" tab (tournaments_list_v4)
-    if (tournaments && tournaments.length > 0) {
-      tournaments.forEach((t: any) => {
-        if (t.name) leaguesSet.add(t.name.trim());
-      });
-    } else {
-      const stored = localStorage.getItem("tournaments_list_v4");
-      if (stored) {
-        try {
-          const presets = JSON.parse(stored);
-          if (Array.isArray(presets)) {
-            presets.forEach((t: any) => {
-              if (t.name) leaguesSet.add(t.name.trim());
-            });
-          }
-        } catch (e) {
-          console.error("Failed to parse tournaments_list_v4 in PlayerStats", e);
-        }
-      }
-    }
-
-    // Also keep leagues from existing matches to cover any unlisted tournaments
-    matches.forEach((m) => {
-      if (m.league) leaguesSet.add(m.league.trim());
-    });
-
-    return Array.from(leaguesSet).sort();
-  }, [tournaments, matches]);
-
+  const uniqueLeagues = useMemo(() => [...new Set([
+    ...(tournaments ?? []).map(tournament => tournament.name),
+    ...matches.map(match => match.league)
+  ].map(name => name?.trim()).filter(Boolean))].sort(), [tournaments, matches]);
   // The tournament an admin has manually marked "highlighted" (Add New Match Data > Tournament
   // Settings), if any - auto-selected below once (not re-applied if the admin later picks ALL
   // manually) and starred in the dropdown.
@@ -206,56 +176,15 @@ export const PlayerStats: React.FC<PlayerStatsProps> = ({
   // it belongs to - reconciling a registered previous nickname back to their current name, and
   // disambiguating two different roster players who share a name (e.g. two players both going by
   // "Shiro" on different teams) by team, so their stats never merge into one person.
-  const rosterByLeague = useMemo(() => {
-    const map: Record<string, RosterPlayer[]> = {};
-    (roster || []).forEach((r) => {
-      const key = (r.league || "").trim().toLowerCase();
-      if (!map[key]) map[key] = [];
-      map[key].push(r);
-    });
-    return map;
-  }, [roster]);
+  const canonicalizePlayerForMatch = useMemo(() => createPlayerIdentityResolver(roster || []), [roster]);
 
-  const canonicalizePlayerForMatch = React.useCallback((rawName: string, leagueName: string, teamName: string) => {
-    const trimmed = (rawName || "").trim();
-    const rosterForLeague = rosterByLeague[(leagueName || "").trim().toLowerCase()];
-    if (!rosterForLeague) return { id: trimmed, name: trimmed };
-    return matchRosterPlayer(trimmed, teamName, rosterForLeague);
-  }, [rosterByLeague]);
-
-  // Whether a Daily Stats record was tagged for the currently selected stage in Player Input
-  // Panel's own "Match Stage" bar - "group" matches anything with none of the other three flags
-  // set, so every record saved before stages existed (all false/unset) still reads as Group Stage.
-  const matchesSelectedStage = React.useCallback((m: Match) => {
-    if (selectedStage === "final") return !!m.isGrandFinal;
-    if (selectedStage === "survival") return !!m.isSurvivalStage;
-    if (selectedStage === "lcq") return !!m.isLastChanceQualifier;
-    return !m.isGrandFinal && !m.isSurvivalStage && !m.isLastChanceQualifier;
-  }, [selectedStage]);
-
-  // Which stages actually have Daily Stats data recorded for the selected league - "Filter Stage"
-  // only offers ones that do, instead of always listing all four regardless of whether there's
-  // anything behind them.
-  const availableStages = useMemo(() => {
-    if (selectedLeague === "ALL") return [];
-    const stages: { key: "group" | "survival" | "lcq" | "final"; label: string; test: (m: Match) => boolean }[] = [
-      { key: "group", label: "Group Stage", test: (m) => !m.isGrandFinal && !m.isSurvivalStage && !m.isLastChanceQualifier },
-      { key: "survival", label: "Survival Stage", test: (m) => !!m.isSurvivalStage },
-      { key: "lcq", label: "Last Chance Qualifier", test: (m) => !!m.isLastChanceQualifier },
-      { key: "final", label: "Grand Final", test: (m) => !!m.isGrandFinal }
-    ];
-    return stages.filter(({ test }) => matches.some(m =>
-      m.isDailyStats && (m.league || "").trim().toLowerCase() === selectedLeague.toLowerCase() && test(m)
-    ));
-  }, [matches, selectedLeague]);
-
-  // If the currently selected stage has no data for this league (or the league just changed), fall
-  // back to the first stage that actually does.
-  useEffect(() => {
-    if (availableStages.length > 0 && !availableStages.some(s => s.key === selectedStage)) {
-      setSelectedStage(availableStages[0].key);
-    }
-  }, [availableStages]);
+  const availableStages = useMemo(() => playerStatsStageOptions(matches.filter(match =>
+    selectedLeague !== "ALL" && (match.league || "").trim().toLowerCase() === selectedLeague.toLowerCase()
+  )), [matches, selectedLeague]);
+  const activeStage = availableStages.some(stage => stage.key === selectedStage)
+    ? selectedStage : availableStages[0]?.key || "";
+  const matchesSelectedStage = React.useCallback((match: Match) =>
+    !activeStage || playerStatsStageKey(match) === activeStage, [activeStage]);
 
   // Extract unique teams list that actually played in the selected tournament/league
   const uniqueTeams = useMemo(() => {
@@ -263,15 +192,16 @@ export const PlayerStats: React.FC<PlayerStatsProps> = ({
     matches.forEach((m) => {
       // If a tournament filter is active, only collect teams from that tournament
       if (selectedLeague !== "ALL" && (m.league || "").trim().toLowerCase() !== selectedLeague.toLowerCase()) return;
+      if (!matchesSelectedStage(m)) return;
       (m.teams || []).forEach((t) => {
         if (t.name) teamsSet.add(canonicalizeTeamForMatch(t.name, m.league || ""));
       });
     });
     return Array.from(teamsSet).sort();
-  }, [matches, selectedLeague, canonicalizeTeamForMatch]);
+  }, [matches, selectedLeague, canonicalizeTeamForMatch, matchesSelectedStage]);
 
   // Every distinct Daily Stats input record for the selected league (a day, a week, or a
-  // "Sepanjang Turnamen" catch-all) - only meaningful for one specific league at a time, so this
+  // full-tournament total) - only meaningful for one specific league at a time, so this
   // stays empty when "ALL" competitions are selected.
   const periodsForLeague = useMemo(() => {
     if (selectedLeague === "ALL") return [];
@@ -280,21 +210,17 @@ export const PlayerStats: React.FC<PlayerStatsProps> = ({
       if (!m.isDailyStats) return;
       if ((m.league || "").trim().toLowerCase() !== selectedLeague.toLowerCase()) return;
       if (!matchesSelectedStage(m)) return;
-      const code = (m.matchCode || "").toUpperCase();
       const key = m.matchCode || m.date || "unknown";
       if (map.has(key)) return;
 
-      // Strips the optional stage prefix Player Input Panel now embeds (DAILY_GF_/SS_/LC_ vs plain
-      // DAILY_ for Group Stage) before checking what kind of period this is - matchesSelectedStage
-      // above already guarantees every record reaching this point is the same stage anyway.
-      const codeAfterStage = code.replace(/^DAILY_(?:GF_|SS_|LC_)?/, "");
+      const codeAfterStage = playerStatsPeriodCode(m);
       let sortKey: number;
       let label: string;
       if (codeAfterStage === "TOURNAMENT") {
         sortKey = Number.MAX_SAFE_INTEGER;
-        label = m.date || key;
+        label = "Full Stage";
       } else if (codeAfterStage.startsWith("WEEK")) {
-        const weekMatch = code.match(/WEEK(\d+)/);
+        const weekMatch = codeAfterStage.match(/WEEK(\d+)/);
         sortKey = weekMatch ? parseInt(weekMatch[1], 10) : 0;
         label = m.date || key;
       } else {
@@ -302,7 +228,7 @@ export const PlayerStats: React.FC<PlayerStatsProps> = ({
         // A Daily Stats "day" record has no session label of its own (only a calendar date) -
         // borrow the real match's "Day N" label for that same date, matching how Tournament
         // Standings' "Filter Day" already shows it, instead of always showing the raw date here.
-        label = m.date ? getDayLabelForDate(m.date, selectedLeague, matches) : key;
+        label = m.date ? getDayLabelForDate(m.date, selectedLeague, matches.filter(matchesSelectedStage)) : key;
       }
       map.set(key, { key, label, sortKey });
     });
@@ -320,11 +246,13 @@ export const PlayerStats: React.FC<PlayerStatsProps> = ({
     const preferredLabels: Record<string, string> = {
       matchesPlayed: "Match Played", elims: "Kills", damage: "Damage", assists: "Assist"
     };
+    const records = matches.filter(match =>
+      (selectedLeague === "ALL" || (match.league || "").trim().toLowerCase() === selectedLeague.toLowerCase()) &&
+      matchesSelectedStage(match)
+    );
 
-    matches.forEach((m) => {
+    records.forEach((m) => {
       if (!m.isDailyStats) return;
-      if (selectedLeague !== "ALL" && (m.league || "").trim().toLowerCase() !== selectedLeague.toLowerCase()) return;
-      if (!matchesSelectedStage(m)) return;
 
       const cols = m.customColumns;
       if (cols && cols.length > 0) {
@@ -347,6 +275,11 @@ export const PlayerStats: React.FC<PlayerStatsProps> = ({
         });
       }
     });
+    if (seen.size === 0 && records.some(record => !record.isDailyStats && record.teams.some(team => team.players?.length))) {
+      for (const key of ["matchesPlayed", "elims", "damage"]) {
+        seen.set(key, { key, label: preferredLabels[key], type: "number" });
+      }
+    }
 
     const known = preferredOrder.filter((k) => seen.has(k)).map((k) => seen.get(k)!);
     const extra = Array.from(seen.values()).filter((c) => !preferredOrder.includes(c.key));
@@ -389,16 +322,20 @@ export const PlayerStats: React.FC<PlayerStatsProps> = ({
         if (selectedGroup !== "ALL" && teamGroupMap[teamName] !== selectedGroup) return;
 
         (t.players || []).forEach((p) => {
-          const identity = canonicalizePlayerForMatch(p.name.trim(), m.league || "", t.name || "");
-          const { id, name } = identity;
+          const identity = canonicalizePlayerForMatch(p.name, m.league || "", t.name || "", p.careerId);
+          const { id, careerId } = identity;
+          const name = selectedLeague === "ALL" ? identity.careerName || identity.name : identity.name;
           if (!id) return;
 
           if (!stats[id]) {
             stats[id] = {
               id,
+              careerId,
               name,
               role: p.role || "Player",
               teamName: teamName || "",
+              teamsPlayed: new Set<string>(),
+              aliases: new Set<string>(),
               matchesCount: 0,
               elims: 0,
               assists: 0,
@@ -407,20 +344,23 @@ export const PlayerStats: React.FC<PlayerStatsProps> = ({
               heals: 0,
               mvpCount: 0,
               wwcdCount: 0,
-              totalSurvivalSeconds: 0,
-              primaryWeapon: p.weapon || "M416",
-              weapons: {},
-              matchesList: [],
+
+
+
+
               placementPoints: 0,
               error: 0,
               // Per-input-period breakdown (one entry per Daily Stats record: a day, a week, or a
-              // "Sepanjang Turnamen" catch-all) - lets Player Stats show each period side by side
+              // full-tournament total) - lets Player Stats show each period side by side
               // instead of only ever showing one grand total.
               periods: {} as Record<string, any>
             };
           }
 
           const ps = stats[id];
+          if (teamName) ps.teamsPlayed.add(teamName);
+          ps.aliases.add(p.name);
+          ps.aliases.add(identity.name);
           if (m.isDailyStats) {
             const canonicalPlayer = remapPlayerCustomKeys(p, m.customColumns);
             accumulateDailyStats(ps, canonicalPlayer);
@@ -445,32 +385,6 @@ export const PlayerStats: React.FC<PlayerStatsProps> = ({
             ps.placementPoints += placementPts;
           }
           ps.teamName = teamName || ps.teamName;
-
-          // Parse survival time (MM:SS) to seconds
-          const parts = (p.survivalTime || "15:00").split(":");
-          if (parts.length === 2) {
-            ps.totalSurvivalSeconds += (parseInt(parts[0], 10) || 0) * 60 + (parseInt(parts[1], 10) || 0);
-          } else {
-            ps.totalSurvivalSeconds += parseInt(p.survivalTime, 10) || 900;
-          }
-
-          // Count weapons used
-          if (p.weapon) {
-            ps.weapons[p.weapon] = (ps.weapons[p.weapon] || 0) + 1;
-          }
-
-          ps.matchesList.push({
-            date: m.date,
-            matchCode: m.matchCode,
-            map: m.map,
-            teamName: t.name,
-            placement: t.placement || 16,
-            wwcd: m.isDailyStats ? (p.wwcdCount ? p.wwcdCount > 0 : false) : (t.placement === 1),
-            elims: p.elims || 0,
-            damage: p.damage || 0,
-            mvp: !!p.mvp,
-            weapon: p.weapon || "M416"
-          });
         });
       });
     });
@@ -484,19 +398,17 @@ export const PlayerStats: React.FC<PlayerStatsProps> = ({
     const statsById = selectedLeague !== "ALL" ? stats : (() => {
       const merged: Record<string, any> = {};
       Object.values(stats).forEach((p: any) => {
-        const key = `${p.name.trim().toLowerCase()}|${(p.teamName || "").trim().toLowerCase()}`;
+        const key = p.careerId || `${p.name.trim().toLowerCase()}|${(p.teamName || "").trim().toLowerCase()}`;
         if (!merged[key]) {
-          merged[key] = { ...p, weapons: { ...p.weapons }, matchesList: [...(p.matchesList || [])] };
+          merged[key] = { ...p, aliases: new Set(p.aliases) };
           return;
         }
         const target = merged[key];
         Object.entries(p).forEach(([k, v]) => {
           if (typeof v === "number") target[k] = (target[k] || 0) + v;
         });
-        target.matchesList = target.matchesList.concat(p.matchesList || []);
-        Object.entries(p.weapons || {}).forEach(([w, count]: [string, any]) => {
-          target.weapons[w] = (target.weapons[w] || 0) + count;
-        });
+
+        p.aliases.forEach((alias: string) => target.aliases.add(alias));
       });
       return merged;
     })();
@@ -512,16 +424,6 @@ export const PlayerStats: React.FC<PlayerStatsProps> = ({
     });
 
     return eligiblePlayers.map((p: any) => {
-      // Find primary weapon
-      let bestWeapon = p.primaryWeapon;
-      let maxCount = 0;
-      Object.entries(p.weapons || {}).forEach(([w, count]: [string, any]) => {
-        if (count > maxCount) {
-          maxCount = count;
-          bestWeapon = w;
-        }
-      });
-
       // Calculate total points based on standard PUBGM scoring (Kills + Placement Points)
       const totalPoints = p.elims + p.placementPoints;
 
@@ -535,21 +437,16 @@ export const PlayerStats: React.FC<PlayerStatsProps> = ({
 
       return {
         ...p,
-        primaryWeapon: bestWeapon,
+        teamDisplay: selectedLeague === "ALL" && p.careerId ? [...p.teamsPlayed].join(" · ") : p.teamName,
         avgElims: p.matchesCount > 0 ? Math.round((p.elims / p.matchesCount) * 10) / 10 : 0,
         avgDamage: p.matchesCount > 0 ? Math.round(p.damage / p.matchesCount) : 0,
-        avgSurvival: p.matchesCount > 0 ? Math.round(p.totalSurvivalSeconds / p.matchesCount) : 0,
-        avgHeals: p.matchesCount > 0 ? Math.round((p.heals / p.matchesCount) * 10) / 10 : 0,
-        avgKnocks: p.matchesCount > 0 ? Math.round((p.knocks / p.matchesCount) * 10) / 10 : 0,
-        mvpRate: p.matchesCount > 0 ? Math.round((p.mvpCount / p.matchesCount) * 100) : 0,
-        wwcdRate: p.matchesCount > 0 ? Math.round((p.wwcdCount / p.matchesCount) * 100) : 0,
         totalPoints: Math.round(totalPoints * 10) / 10,
         mvpScore: mvpScore !== null ? Math.round(mvpScore * 1000) / 1000 : null
       };
     });
   }, [matches, selectedLeague, selectedTeam, selectedGroup, teamGroupMap, canonicalizeTeamForMatch, canonicalizePlayerForMatch, mvpFormula, matchesSelectedStage]);
 
-  // When a specific day/week/tournament-wide period is picked (instead of "ALL"/Keseluruhan),
+  // When a specific day/week/tournament-wide period is picked (instead of "ALL"),
   // swap each player's totals for just that one record's numbers and drop anyone who didn't
   // appear in it - one clean set of columns either way, instead of comparing every period side by
   // side in one increasingly wide table as a league racks up more recorded days.
@@ -569,9 +466,9 @@ export const PlayerStats: React.FC<PlayerStatsProps> = ({
           matchesCount,
           avgElims: Math.round((elims / matchesCount) * 10) / 10,
           avgDamage: Math.round(damage / matchesCount),
-          avgHeals: Math.round(((bucket.heals || 0) / matchesCount) * 10) / 10,
-          avgKnocks: Math.round(((bucket.knocks || 0) / matchesCount) * 10) / 10,
-          wwcdRate: Math.round(((bucket.wwcdCount || 0) / matchesCount) * 100),
+
+
+
           totalPoints: Math.round((elims + placementPoints) * 10) / 10
         };
       })
@@ -599,7 +496,8 @@ export const PlayerStats: React.FC<PlayerStatsProps> = ({
   const filteredPlayers = useMemo(() => {
     return periodScopedPlayers
       .filter((p) => {
-        const matchesSearch = p.name.toLowerCase().includes(searchTerm.toLowerCase());
+        const query = searchTerm.trim().toLowerCase();
+        const matchesSearch = [p.name, ...p.aliases].some(name => name.toLowerCase().includes(query));
         return matchesSearch;
       })
       .sort((a, b) => {
@@ -661,30 +559,34 @@ export const PlayerStats: React.FC<PlayerStatsProps> = ({
     // Matched by the same team-aware identity the table itself uses, so two different roster
     // players who happen to share a name (see matchRosterPlayer) never get mixed into each
     // other's records here.
-    const records: { league: string; date?: string; week?: string; tournamentWide?: boolean; isGrandFinal?: boolean; isSurvivalStage?: boolean; isLastChanceQualifier?: boolean; label: string }[] = [];
+    const records: (PlayerStatsPeriod & { league: string; label: string })[] = [];
     matches.forEach(m => {
       if (!m.isDailyStats) return;
-      const hasPlayer = (m.teams || []).some(t => (t.players || []).some(p => canonicalizePlayerForMatch(p.name.trim(), m.league || "", t.name || "").id === playerId));
+      const hasPlayer = (m.teams || []).some(t => (t.players || []).some(p =>
+        canonicalizePlayerForMatch(p.name, m.league || "", t.name || "", p.careerId).id === playerId
+      ));
       if (!hasPlayer) return;
-      const code = (m.matchCode || "").toUpperCase();
-      // Strips the optional Player Input Panel stage prefix (DAILY_GF_/SS_/LC_ vs plain DAILY_ for
-      // Group Stage) before checking what kind of period this is.
-      const codeAfterStage = code.replace(/^DAILY_(?:GF_|SS_|LC_)?/, "");
+      const codeAfterStage = playerStatsPeriodCode(m);
       const isWeekRecord = codeAfterStage.startsWith("WEEK");
       const isTournamentWide = codeAfterStage === "TOURNAMENT";
-      const stageLabel = m.isGrandFinal ? "Grand Final" : m.isSurvivalStage ? "Survival Stage" : m.isLastChanceQualifier ? "LCQ" : "Group Stage";
+      const stageKey = playerStatsStageKey(m);
+      const stageMatches = matches.filter(match => playerStatsStageKey(match) === stageKey);
+      const stageLabel = playerStatsStageLabel(stageMatches.find(match =>
+        !match.isDailyStats && match.league?.trim().toLowerCase() === m.league?.trim().toLowerCase()
+      ) || m);
       records.push({
         league: m.league || "",
         date: isWeekRecord || isTournamentWide ? undefined : m.date,
         week: isWeekRecord ? m.date : undefined,
         tournamentWide: isTournamentWide,
+        stage: m.stage,
         isGrandFinal: m.isGrandFinal,
         isSurvivalStage: m.isSurvivalStage,
         isLastChanceQualifier: m.isLastChanceQualifier,
         label: `${m.league || "-"} • ${stageLabel} • ${
-          isTournamentWide ? "Sepanjang Turnamen" :
+          isTournamentWide ? "Full Stage" :
           isWeekRecord ? (m.date || "-") :
-          m.date ? getDayLabelForDate(m.date, m.league || "", matches) : "-"
+          m.date ? getDayLabelForDate(m.date, m.league || "", stageMatches) : "-"
         }`
       });
     });
@@ -696,7 +598,7 @@ export const PlayerStats: React.FC<PlayerStatsProps> = ({
     const records = getPlayerDailyRecords(player.id);
     if (records.length === 0) return;
     if (records.length === 1) {
-      if (onEditPlayerRecord) onEditPlayerRecord(records[0].league, { date: records[0].date, week: records[0].week, tournamentWide: records[0].tournamentWide, isGrandFinal: records[0].isGrandFinal, isSurvivalStage: records[0].isSurvivalStage, isLastChanceQualifier: records[0].isLastChanceQualifier });
+      onEditPlayerRecord?.(records[0].league, records[0]);
       return;
     }
     setEditPickerModal({ isOpen: true, playerName: player.name, records });
@@ -789,15 +691,12 @@ export const PlayerStats: React.FC<PlayerStatsProps> = ({
             </select>
           </div>
 
-          {/* Stage Dropdown - which stage's Daily Stats records to show (tagged in Player Input
-              Panel's own "Match Stage" bar). Group Stage is the default/most common case. Survival
-              Stage/LCQ/Grand Final don't have the Group A-E breakdown Group Stage does, so the
-              Filter Group control below only applies while Group Stage is selected. */}
           <div className="space-y-1">
             <label className="text-[10px] font-mono font-bold text-slate-500 uppercase">FILTER STAGE:</label>
             <select
-              value={selectedStage}
-              onChange={(e) => setSelectedStage(e.target.value as typeof selectedStage)}
+              aria-label="Filter Stage"
+              value={activeStage}
+              onChange={event => setSelectedStage(event.target.value)}
               disabled={selectedLeague === "ALL"}
               className={`w-full p-2 rounded-lg text-xs font-mono border focus:outline-none focus:ring-1 focus:ring-amber-500 cursor-pointer transition-all ${
                 selectedLeague === "ALL"
@@ -806,7 +705,7 @@ export const PlayerStats: React.FC<PlayerStatsProps> = ({
               }`}
             >
               {availableStages.length === 0 ? (
-                <option value={selectedStage}>No Stage Data Yet</option>
+                <option value="">{selectedLeague === "ALL" ? "All Stages" : "No Stage Data Yet"}</option>
               ) : (
                 availableStages.map(s => (
                   <option key={s.key} value={s.key}>{s.label}</option>
@@ -819,7 +718,7 @@ export const PlayerStats: React.FC<PlayerStatsProps> = ({
               Standings Filter" turned on (same opt-in Tournament Settings uses), same reasoning as
               there: an incomplete/stale Group A-E roster would otherwise misleadingly show a
               near-empty group. */}
-          {selectedStage === "group" && groupsList.length > 0 && (
+          {activeStage === "group" && groupsList.length > 0 && (
             <div className="space-y-1">
               <label className="text-[10px] font-mono font-bold text-slate-500 uppercase">FILTER GROUP:</label>
               <select
@@ -836,7 +735,7 @@ export const PlayerStats: React.FC<PlayerStatsProps> = ({
             </div>
           )}
 
-          {/* Period Dropdown - "Keseluruhan" (ALL) is the whole tournament's combined total;
+          {/* Period Dropdown - "All Periods" (ALL) is the whole tournament's combined total;
               otherwise scopes the table to just one recorded day/week/tournament-wide record. */}
           <div className="space-y-1">
             <label className="text-[10px] font-mono font-bold text-slate-500 uppercase">VIEW PERIOD:</label>
@@ -856,7 +755,7 @@ export const PlayerStats: React.FC<PlayerStatsProps> = ({
                 <option value="ALL">-- NO PERIODS RECORDED --</option>
               ) : (
                 <>
-                  <option value="ALL">-- KESELURUHAN (TOTAL) --</option>
+                  <option value="ALL">-- ALL PERIODS (TOTAL) --</option>
                   {periodsForLeague.map((period) => (
                     <option key={period.key} value={period.key}>{period.label}</option>
                   ))}
@@ -933,10 +832,7 @@ export const PlayerStats: React.FC<PlayerStatsProps> = ({
             isDarkMode ? "bg-slate-900/50 text-slate-400" : "bg-white border border-slate-200 text-slate-600"
           }`}>
             <User className="w-10 h-10 text-amber-500/80 mb-2 animate-pulse" />
-            <p className="font-mono text-xs font-bold uppercase tracking-wider text-slate-400">Player-Level Stats Disabled</p>
-            <p className="max-w-md text-[11px] leading-relaxed text-slate-500 font-mono">
-              The tracking system has been simplified to only log team performance (Eliminations & Placement) without individual pro player stat details per game.
-            </p>
+            <p className="font-mono text-xs font-bold uppercase tracking-wider text-slate-400">No Player Stats for This Selection</p>
           </div>
         ) : filteredPlayers.length === 0 ? (
           <div className={`py-12 text-center font-mono text-xs rounded-2xl ${
@@ -1002,7 +898,7 @@ export const PlayerStats: React.FC<PlayerStatsProps> = ({
                           {/* Team name - clamped to 2 lines so a long team name doesn't grow this
                               row taller than its neighbors and throw off row alignment */}
                           <td className="py-3 px-4 font-semibold text-slate-300 max-w-[160px]">
-                            <span className="tracking-tight text-slate-300 line-clamp-2 break-words">{p.teamName || "-"}</span>
+                            <span className="tracking-tight text-slate-300 line-clamp-2 break-words">{p.teamDisplay || "-"}</span>
                           </td>
                           {/* Dynamic columns values - the league/team-wide total, or (with a
                               specific day/week/tournament-wide period picked via Filter Period)
@@ -1092,7 +988,7 @@ export const PlayerStats: React.FC<PlayerStatsProps> = ({
                       {p.name}
                     </h3>
                     <div className="flex items-center gap-1.5 text-[10px] font-mono text-slate-500 mt-0.5">
-                      {p.teamName && <span className="text-slate-400 font-bold">{p.teamName}</span>}
+                      {p.teamDisplay && <span className="text-slate-400 font-bold">{p.teamDisplay}</span>}
                     </div>
                   </div>
 
@@ -1260,7 +1156,7 @@ export const PlayerStats: React.FC<PlayerStatsProps> = ({
                   type="button"
                   onClick={() => {
                     if (onDeletePlayerStats) {
-                      onDeletePlayerStats(deleteConfirmModal.playerName, deleteConfirmModal.teamName);
+                      onDeletePlayerStats(deleteConfirmModal.playerName, deleteConfirmModal.teamName, deleteConfirmModal.playerId);
                     }
                     setDeleteConfirmModal({ isOpen: false, playerId: "", playerName: "", teamName: "" });
                   }}
@@ -1298,7 +1194,7 @@ export const PlayerStats: React.FC<PlayerStatsProps> = ({
                   type="button"
                   onClick={() => {
                     setEditPickerModal({ isOpen: false, playerName: "", records: [] });
-                    if (onEditPlayerRecord) onEditPlayerRecord(rec.league, { date: rec.date, week: rec.week, tournamentWide: rec.tournamentWide, isGrandFinal: rec.isGrandFinal, isSurvivalStage: rec.isSurvivalStage, isLastChanceQualifier: rec.isLastChanceQualifier });
+                    onEditPlayerRecord?.(rec.league, rec);
                   }}
                   className={`w-full text-left px-3.5 py-2.5 rounded-xl border font-bold transition-all cursor-pointer flex items-center justify-between gap-2 ${
                     isDarkMode ? "bg-slate-950 border-slate-800 text-slate-200 hover:border-amber-500/50" : "bg-slate-50 border-slate-200 text-slate-800 hover:border-amber-400"

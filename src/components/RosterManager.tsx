@@ -4,6 +4,7 @@ import {
 } from "lucide-react";
 import { Match } from "../types";
 import { getTournamentTeamList, sameLeague } from "../utils";
+import { rosterCareerId } from "../playerCareer";
 
 export interface RosterPlayer {
   id?: string;
@@ -14,6 +15,8 @@ export interface RosterPlayer {
   // Old nicknames this player used before a rename, so stats logged under the old name still
   // get reconciled onto this player instead of showing up as a separate person.
   previousNames?: string[];
+  createdAt?: string;
+  playerIdentity?: string;
   // Display-only reference for admins - lets two different real people who happen to share the
   // same in-game nickname be told apart at a glance in Squad Roster, without feeding into any
   // stats-matching logic (name/team/previousNames still drive that, same as before).
@@ -43,19 +46,7 @@ export const RosterManager: React.FC<RosterManagerProps> = ({
   tournaments,
   onUpdateTournaments
 }) => {
-  const [selectedLeague, setSelectedLeague] = useState(() => {
-    if (tournaments && tournaments.length > 0) {
-      if (tournaments[0]?.name) return tournaments[0].name;
-    }
-    const stored = localStorage.getItem("tournaments_list_v4");
-    if (stored) {
-      try {
-        const parsed = JSON.parse(stored);
-        if (parsed[0]?.name) return parsed[0].name;
-      } catch (e) {}
-    }
-    return "PMSL SEA 2026";
-  });
+  const [selectedLeague, setSelectedLeague] = useState(tournaments?.[0]?.name || "");
   const [searchTerm, setSearchTerm] = useState("");
   const [selectedRoleFilter, setSelectedRoleFilter] = useState("ALL");
   const [isFormOpen, setIsFormOpen] = useState(false);
@@ -75,33 +66,19 @@ export const RosterManager: React.FC<RosterManagerProps> = ({
   const [form, setForm] = useState<RosterPlayer>({
     name: "",
     role: "Player",
-    team: "Netral",
+    team: "",
     league: selectedLeague
   });
 
   // Unique list of leagues and teams from the roster
-  const tournamentsList = React.useMemo(() => {
-    if (tournaments && tournaments.length > 0) {
-      return tournaments;
-    }
-    const stored = localStorage.getItem("tournaments_list_v4");
-    if (stored) {
-      try {
-        return JSON.parse(stored);
-      } catch (e) {
-        console.error("Failed to parse tournaments in RosterManager", e);
-      }
-    }
-    return [
-      { id: "pmsl_sea_2026", name: "PMSL SEA 2026", format: "16", teams16Text: "" }
-    ];
-  }, [tournaments, matches, roster]);
-
-  const leagues = React.useMemo(() => {
-    const tNames = tournamentsList.map((t: any) => t.name).filter(Boolean);
-    return Array.from(new Set(tNames));
-  }, [tournamentsList]);
-
+  const tournamentsList = tournaments ?? [];
+  const leagues = React.useMemo(() =>
+    [...new Set([
+      ...tournamentsList.map(tournament => tournament.name),
+      ...matches.map(match => match.league),
+      ...roster.map(player => player.league)
+    ].map(name => name?.trim()).filter(Boolean))],
+  [tournaments, matches, roster]);
   // The tournament an admin has manually marked "highlighted" (Add New Match Data > Tournament
   // Settings), if any - starred in the dropdown below.
   const highlightedLeagueName = React.useMemo(() => {
@@ -248,6 +225,8 @@ export const RosterManager: React.FC<RosterManagerProps> = ({
 
   // Comma-separated old nicknames, edited as free text and parsed into an array on submit
   const [previousNamesInput, setPreviousNamesInput] = useState("");
+  const canLinkHistory = editingPlayer && !editingPlayer.playerIdentity &&
+    !roster.some(player => player.playerIdentity && player.playerIdentity === rosterCareerId(editingPlayer));
 
   // Bulk "Add Players" form - one League/Team/ABBR shared across every row (adding a whole squad
   // at once), so only the name/nickname/role actually differ per row. Starts with 4 blank rows,
@@ -308,10 +287,9 @@ export const RosterManager: React.FC<RosterManagerProps> = ({
     }
 
     try {
-      const previousNames = previousNamesInput
-        .split(",")
-        .map(n => n.trim())
-        .filter(n => n.length > 0 && n.toLowerCase() !== trimmedName.toLowerCase());
+      const previousNames = [...new Set([...previousNamesInput.split(","), editingPlayer?.name || ""]
+        .map(name => name.trim())
+        .filter(name => name && name.toLowerCase() !== trimmedName.toLowerCase()))];
       await onSavePlayer({ ...form, name: trimmedName, previousNames });
       if (form.team.trim()) {
         handleTeamAbbrChange(form.league, form.team.toUpperCase().trim(), abbrInput);
@@ -519,6 +497,20 @@ export const RosterManager: React.FC<RosterManagerProps> = ({
                     className={`flex-1 rounded-lg p-1.5 text-xs focus:outline-none border focus:ring-1 focus:ring-amber-500 ${isDarkMode ? "bg-slate-900 border-slate-800 text-slate-300" : "bg-slate-50 border-slate-200 text-slate-700"}`}
                   />
                 </div>
+                {canLinkHistory && (
+                  <label className="entry-field">
+                    Link Career Profile
+                    <select value={form.playerIdentity || ""} onChange={event => {
+                      const playerIdentity = event.target.value || undefined;
+                      setForm(previous => ({ ...previous, playerIdentity }));
+                    }}>
+                      <option value="">Keep separate profile</option>
+                      {roster.filter(player => !sameLeague(player.league, form.league) && rosterCareerId(player)).map(player => (
+                        <option key={player.id} value={rosterCareerId(player)}>{player.name} · {player.team} · {player.league}</option>
+                      ))}
+                    </select>
+                  </label>
+                )}
                 <div className="flex items-center gap-2 pt-1">
                   <span className="text-[9px] text-slate-500 uppercase font-bold shrink-0">Real Name:</span>
                   <input
@@ -637,7 +629,7 @@ export const RosterManager: React.FC<RosterManagerProps> = ({
                   value={form.league}
                   onChange={(e) => {
                     const newLeague = e.target.value;
-                    setForm(prev => ({ ...prev, league: newLeague, team: "Netral" }));
+                    setForm(prev => ({ ...prev, league: newLeague, team: "" }));
                     setUseCustomTeam(false);
                     setAbbrInput("");
                     setAliasInput("");
@@ -860,7 +852,7 @@ export const RosterManager: React.FC<RosterManagerProps> = ({
           <RefreshCw className="w-8 h-8 text-amber-500 animate-spin" />
           <span className="text-xs text-slate-400">Fetching active roster data...</span>
         </div>
-      ) : roster.filter(p => (p.league || "PMSL SEA 2026").trim().toLowerCase() === selectedLeague.trim().toLowerCase()).length === 0 ? (
+      ) : roster.filter(p => sameLeague(p.league, selectedLeague)).length === 0 ? (
         <div className={`text-center py-12 rounded-2xl text-xs text-slate-500 ${isDarkMode ? "bg-slate-900/50" : "bg-white border border-slate-200"}`}>
           No players registered yet for {selectedLeague}.
         </div>
@@ -868,7 +860,7 @@ export const RosterManager: React.FC<RosterManagerProps> = ({
         <div className="grid grid-cols-1 md:grid-cols-2 gap-8 items-start">
           {Object.keys(
             roster
-              .filter(p => (p.league || "PMSL SEA 2026").trim().toLowerCase() === selectedLeague.trim().toLowerCase())
+              .filter(p => sameLeague(p.league, selectedLeague))
               .reduce((acc: Record<string, RosterPlayer[]>, p: RosterPlayer) => {
                 const t = (p.team || "Level Up Indonesia").toUpperCase().trim();
                 if (!acc[t]) acc[t] = [];
@@ -879,7 +871,7 @@ export const RosterManager: React.FC<RosterManagerProps> = ({
             .sort()
             .map((teamName) => {
               const teamPlayers = roster
-                .filter(p => (p.league || "PMSL SEA 2026").trim().toLowerCase() === selectedLeague.trim().toLowerCase())
+                .filter(p => sameLeague(p.league, selectedLeague))
                 .filter(
                   (p) => (p.team || "Level Up Indonesia").toUpperCase().trim() === teamName
                 )

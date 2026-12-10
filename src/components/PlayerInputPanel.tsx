@@ -1,7 +1,8 @@
 import React, { useState, useMemo, useEffect, useRef } from "react";
 import { Match, Team, DailyStatsEntry } from "../types";
 import { RosterPlayer } from "./RosterManager";
-import { getMatchWeekLabel, getTournamentTeamList, canonicalizeTeamName, matchRosterPlayer, formatDateDMY, canonicalCustomKey } from "../utils";
+import { getMatchWeekLabel, getTournamentTeamList, canonicalizeTeamName, matchRosterPlayer, formatDateDMY, canonicalCustomKey, sameLeague } from "../utils";
+import { playerStatsCodePrefix, playerStatsPeriodCode, playerStatsStageKey, playerStatsStageOptions, type PlayerStatsPeriod } from "../tournamentStages";
 import {
   Users, Save, RefreshCw, Layers, CheckCircle,
   Plus, Trash2
@@ -20,7 +21,7 @@ interface PlayerInputPanelProps {
   onUpdateTournaments?: (updatedTournaments: any[]) => void;
   // Lets other tabs (e.g. Player Stats "Edit") deep-link straight into an already-posted
   // league+period record here instead of the admin having to reselect it manually.
-  presetSelection?: { league: string; date?: string; week?: string; tournamentWide?: boolean; isGrandFinal?: boolean; isSurvivalStage?: boolean; isLastChanceQualifier?: boolean } | null;
+  presetSelection?: (PlayerStatsPeriod & { league: string }) | null;
   onConsumedPresetSelection?: () => void;
 }
 
@@ -59,7 +60,7 @@ const slugifyColumnLabel = (label: string): string => {
 };
 
 // Player fields that are never shown/edited as a data column in this grid.
-const NON_COLUMN_PLAYER_KEYS = new Set(["name", "role", "weapon", "survivalTime", "knocks", "mvp", "elimsPercent", "dmgPercent"]);
+const NON_COLUMN_PLAYER_KEYS = new Set(["name", "careerId", "role", "weapon", "survivalTime", "knocks", "mvp", "elimsPercent", "dmgPercent"]);
 
 // Reconstructs a column list straight from a saved record's player data, for records saved before
 // customColumns existed (or before the matching Supabase column was added) - those have no
@@ -111,89 +112,18 @@ export const PlayerInputPanel: React.FC<PlayerInputPanelProps> = ({
 }) => {
   // 1. Tournament Selection - Strictly synchronized with non-daily matches
   const [selectedLeague, setSelectedLeague] = useState<string>("");
+  const linkedCareerIds = useMemo(() => new Set(roster.map(player => player.playerIdentity).filter(Boolean)), [roster]);
 
-  const leagues = useMemo(() => {
-    const list = new Set<string>();
-    // First, add all tournaments configured in tournaments list
-    if (tournaments && tournaments.length > 0) {
-      tournaments.forEach(t => {
-        if (t.name) list.add(t.name.trim());
-      });
-    } else {
-      const stored = localStorage.getItem("tournaments_list_v4");
-      if (stored) {
-        try {
-          const parsed = JSON.parse(stored);
-          if (Array.isArray(parsed)) {
-            parsed.forEach((t: any) => {
-              if (t.name) list.add(t.name.trim());
-            });
-          }
-        } catch (e) {}
-      }
-    }
-    // Second, add any other leagues from real match results
-    matches.forEach(m => {
-      if (m.league) {
-        list.add(m.league.trim());
-      }
-    });
-    return Array.from(list).sort();
-  }, [tournaments, matches]);
-
+  const leagues = useMemo(() => [...new Set([
+    ...(tournaments ?? []).map(tournament => tournament.name),
+    ...matches.map(match => match.league)
+  ].map(name => name?.trim()).filter(Boolean))].sort(), [tournaments, matches]);
   // Auto select first tournament on load
   useEffect(() => {
     if (leagues.length > 0 && !selectedLeague) {
       setSelectedLeague(leagues[0]);
     }
   }, [leagues, selectedLeague]);
-
-  // Player names typed into the spreadsheet must link back to a registered Squad Roster player
-  // for this league (either their current name or a registered previous nickname) - used both to
-  // power the name autocomplete and to validate on save.
-  const rosterForLeague = useMemo(() => {
-    return (roster || []).filter(r => (r.league || "").trim().toLowerCase() === selectedLeague.trim().toLowerCase());
-  }, [roster, selectedLeague]);
-
-  const rosterNamesForLeague = useMemo(() => {
-    const set = new Set<string>();
-    rosterForLeague.forEach(r => {
-      set.add(r.name.trim().toLowerCase());
-      (r.previousNames || []).forEach(pn => set.add(pn.trim().toLowerCase()));
-    });
-    return set;
-  }, [rosterForLeague]);
-
-  const rosterNameOptions = useMemo(() => {
-    const names = new Set<string>();
-    rosterForLeague.forEach(r => names.add(r.name.trim()));
-    return Array.from(names).sort();
-  }, [rosterForLeague]);
-
-  // Typed/pasted name (current name or a registered previous nickname) -> that roster player's
-  // team, used to auto-fill the Team cell so it doesn't have to be typed twice. A name shared by
-  // two different roster players on different teams (see matchRosterPlayer) maps to null instead -
-  // ambiguous, so the Team field is left for the admin to fill in by hand rather than guessing.
-  const nameToTeamMap = useMemo(() => {
-    const map: Record<string, string | null> = {};
-    rosterForLeague.forEach(r => {
-      const names = [r.name.trim().toLowerCase(), ...(r.previousNames || []).map(pn => pn.trim().toLowerCase())];
-      names.forEach(n => {
-        if (!n) return;
-        map[n] = n in map ? null : r.team;
-      });
-    });
-    return map;
-  }, [rosterForLeague]);
-
-  // Reconciles a typed name (given the team it's being entered under) back to the specific
-  // roster player it belongs to - both resolving a registered previous nickname back to their
-  // current name, and disambiguating two different roster players who share a name by team, so
-  // this record always stores the right person's actual current name.
-  const canonicalizePlayer = React.useCallback(
-    (rawName: string, teamName: string) => matchRosterPlayer(rawName, teamName, rosterForLeague).name,
-    [rosterForLeague]
-  );
 
   // Look up the selected tournament's preset to see which stats granularities it supports.
   // Not every tournament tracks both - day and week are independently opt-in per tournament.
@@ -214,8 +144,7 @@ export const PlayerInputPanel: React.FC<PlayerInputPanelProps> = ({
   // Missing config defaults to day-only, matching every tournament's behavior before this setting existed.
   const dayStatsEnabled = selectedTournamentPreset ? selectedTournamentPreset.playerStatsDayEnabled !== false : true;
   const weekStatsEnabled = !!selectedTournamentPreset?.playerStatsWeekEnabled;
-  // "Sepanjang Turnamen" (whole-tournament): one single record with no day/week breakdown, meant
-  // for old/legacy data that predates or doesn't fit a clean day/week structure.
+  // A single record for the entire selected stage, without a day/week breakdown.
   const tournamentStatsEnabled = !!selectedTournamentPreset?.playerStatsTournamentEnabled;
 
   // Lives here (not in Input Match Data) since it's specifically about how player stats are
@@ -238,51 +167,18 @@ export const PlayerInputPanel: React.FC<PlayerInputPanelProps> = ({
     if (fallback) setStatsMode(fallback);
   }, [selectedLeague, dayStatsEnabled, weekStatsEnabled, tournamentStatsEnabled, statsMode]);
 
-  // Which stage this day/week/tournament-wide record's stats belong to - same idea as Add Match
-  // Data's "Match Stage" bar, so Player Stats can later show e.g. Grand Final-only MVP separately
-  // from the regular Group Stage numbers instead of always lumping every period together. Defaults
-  // to Group Stage (all three false), matching every record saved before this existed.
-  const [isGrandFinal, setIsGrandFinal] = useState(false);
-  const [isSurvivalStage, setIsSurvivalStage] = useState(false);
-  const [isLastChanceQualifier, setIsLastChanceQualifier] = useState(false);
-
-  // 2. Extract existing dates for the selected tournament, scoped to whichever stage is picked
-  // above - a date that only had Group Stage games played on it shouldn't be offered while entering
-  // Grand Final stats, and vice versa.
-  const matchStageFilter = React.useCallback((m: Match) => {
-    if (isGrandFinal) return !!m.isGrandFinal;
-    if (isSurvivalStage) return !!m.isSurvivalStage;
-    if (isLastChanceQualifier) return !!m.isLastChanceQualifier;
-    return !m.isGrandFinal && !m.isSurvivalStage && !m.isLastChanceQualifier;
-  }, [isGrandFinal, isSurvivalStage, isLastChanceQualifier]);
-
-  const availableDates = useMemo(() => {
-    if (!selectedLeague) return [];
-    const dates = new Set<string>();
-    matches.forEach(m => {
-      if (m.league && m.league.toLowerCase().trim() === selectedLeague.toLowerCase().trim() && m.date && matchStageFilter(m)) {
-        dates.add(m.date);
-      }
-    });
-    return Array.from(dates).sort((a, b) => a.localeCompare(b)); // Ascending - oldest date first
-  }, [matches, selectedLeague, matchStageFilter]);
-
-  // Extract existing weeks for the selected tournament (only present when matchCodes encode a week)
-  const availableWeeks = useMemo(() => {
-    if (!selectedLeague) return [];
-    const weeks = new Set<string>();
-    matches.forEach(m => {
-      if (m.league && m.league.toLowerCase().trim() === selectedLeague.toLowerCase().trim() && matchStageFilter(m)) {
-        const w = getMatchWeekLabel(m);
-        if (w) weeks.add(w);
-      }
-    });
-    return Array.from(weeks).sort((a, b) => {
-      const na = parseInt(a.replace(/\D/g, ""), 10);
-      const nb = parseInt(b.replace(/\D/g, ""), 10);
-      return na - nb; // Ascending, matching availableDates' oldest-first order
-    });
-  }, [matches, selectedLeague, matchStageFilter]);
+  const [stageChoice, setStageChoice] = useState("");
+  const leagueMatches = useMemo(() => matches.filter(match =>
+    !match.isDailyStats && Boolean(selectedLeague) && sameLeague(match.league, selectedLeague)
+  ), [matches, selectedLeague]);
+  const availableStages = useMemo(() => playerStatsStageOptions(leagueMatches), [leagueMatches]);
+  const stageKey = stageChoice || availableStages[0]?.key || "";
+  const stageMatches = useMemo(() => leagueMatches.filter(match => playerStatsStageKey(match) === stageKey), [leagueMatches, stageKey]);
+  const stageMatch = stageMatches[0];
+  const codePrefix = playerStatsCodePrefix(stageMatch || {});
+  const availableDates = useMemo(() => [...new Set(stageMatches.map(match => match.date).filter(Boolean))].sort(), [stageMatches]);
+  const availableWeeks = useMemo(() => [...new Set<string>(stageMatches.map(getMatchWeekLabel).filter((week): week is string => !!week))]
+    .sort((a, b) => a.localeCompare(b, undefined, { numeric: true })), [stageMatches]);
 
   // 3. Date/Week Selection state
   const [selectedDate, setSelectedDate] = useState<string>("");
@@ -291,19 +187,16 @@ export const PlayerInputPanel: React.FC<PlayerInputPanelProps> = ({
   // Holds a date/week requested via `presetSelection` (deep-link from Player Stats "Edit") until
   // the date/week effects below get a chance to apply it - they'd otherwise immediately overwrite
   // it back to the most-recent entry as soon as `selectedLeague` changes.
-  const pendingPresetPeriodRef = useRef<{ date?: string; week?: string } | null>(null);
+  const pendingPresetPeriodRef = useRef<PlayerInputPanelProps["presetSelection"]>(null);
 
   // Apply an incoming deep-link selection once, then let the parent clear it
   useEffect(() => {
     if (!presetSelection) return;
-    pendingPresetPeriodRef.current = { date: presetSelection.date, week: presetSelection.week };
+    pendingPresetPeriodRef.current = presetSelection;
     setSelectedLeague(presetSelection.league);
-    // Carries the stage that record was tagged under (Group/Survival/LCQ/Grand Final) - without
-    // this, deep-linking in from Player Stats would land back on the Group Stage default and show
-    // an empty grid instead of the record actually being edited.
-    setIsGrandFinal(!!presetSelection.isGrandFinal);
-    setIsSurvivalStage(!!presetSelection.isSurvivalStage);
-    setIsLastChanceQualifier(!!presetSelection.isLastChanceQualifier);
+    setStageChoice(playerStatsStageKey(presetSelection));
+    setSelectedDate(presetSelection.date ?? "");
+    setSelectedWeek(presetSelection.week ?? "");
     if (presetSelection.tournamentWide) {
       setStatsMode("tournament");
     } else if (presetSelection.week) {
@@ -315,44 +208,44 @@ export const PlayerInputPanel: React.FC<PlayerInputPanelProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [presetSelection]);
 
-  // Adjust date selection when selectedLeague or availableDates changes
   useEffect(() => {
-    if (availableDates.length > 0) {
-      const pendingDate = pendingPresetPeriodRef.current?.date;
-      if (pendingDate && availableDates.includes(pendingDate)) {
-        setSelectedDate(pendingDate);
-        pendingPresetPeriodRef.current = { ...pendingPresetPeriodRef.current, date: undefined };
-      } else {
-        // availableDates is sorted oldest-first for display - the most recent date (the one an
-        // admin most likely wants to keep entering stats for) is the last entry, not the first.
-        setSelectedDate(availableDates[availableDates.length - 1]);
-      }
-    } else {
-      setSelectedDate("");
+    const pending = pendingPresetPeriodRef.current;
+    if (pending && sameLeague(pending.league, selectedLeague) && playerStatsStageKey(pending) === stageKey) {
+      setSelectedDate(pending.date ?? availableDates[availableDates.length - 1] ?? "");
+      setSelectedWeek(pending.week ?? availableWeeks[0] ?? "");
+      pendingPresetPeriodRef.current = null;
+      return;
     }
-  }, [selectedLeague, availableDates]);
+    setSelectedDate(availableDates[availableDates.length - 1] ?? "");
+    setSelectedWeek(availableWeeks[0] ?? "");
+  }, [selectedLeague, stageKey, availableDates, availableWeeks]);
 
-  // Adjust week selection when selectedLeague or availableWeeks changes
-  useEffect(() => {
-    if (availableWeeks.length > 0) {
-      const pendingWeek = pendingPresetPeriodRef.current?.week;
-      if (pendingWeek && availableWeeks.includes(pendingWeek)) {
-        setSelectedWeek(pendingWeek);
-        pendingPresetPeriodRef.current = { ...pendingPresetPeriodRef.current, week: undefined };
-      } else {
-        setSelectedWeek(availableWeeks[0]);
-      }
-    } else {
-      setSelectedWeek("");
-    }
-  }, [selectedLeague, availableWeeks]);
-
-  // Embeds the selected stage into the record's matchCode (Group Stage stays unprefixed, matching
-  // every record saved before stages existed) so a Grand Final/Survival Stage/LCQ record never
-  // collides with a Group Stage one that happens to fall on the same date/week - each stage's
-  // periods stay their own separate records instead of overwriting each other.
-  const stageCodePrefix = isGrandFinal ? "GF_" : isSurvivalStage ? "SS_" : isLastChanceQualifier ? "LC_" : "";
-  const dailyWeekMatchCode = (week: string) => "DAILY_" + stageCodePrefix + week.replace(/\s+/g, "").toUpperCase();
+  const periodMatches = useMemo(() => stageMatches.filter(match =>
+    statsMode === "tournament" || (statsMode === "week" ? selectedWeek && getMatchWeekLabel(match) === selectedWeek : selectedDate && match.date === selectedDate)
+  ), [stageMatches, statsMode, selectedWeek, selectedDate]);
+  const eligibleTeams = useMemo(() => new Map(periodMatches.flatMap(match => match.teams.map(team => {
+    const name = canonicalizeTeam(team.name);
+    return [name.toLowerCase(), name] as const;
+  })).filter(([key]) => key)), [periodMatches, canonicalizeTeam]);
+  const eligibleRoster = useMemo(() => roster.filter(player => sameLeague(player.league, selectedLeague))
+    .map(player => ({ ...player, team: canonicalizeTeam(player.team) }))
+    .filter(player => eligibleTeams.has(player.team.toLowerCase())), [roster, selectedLeague, canonicalizeTeam, eligibleTeams]);
+  const rosterNameOptions = [...new Set(eligibleRoster.map(player => player.name.trim()))].sort();
+  const rosterTeamsByName = useMemo(() => {
+    const names = new Map<string, Set<string>>();
+    eligibleRoster.forEach(player => [player.name, ...(player.previousNames || [])].forEach(alias => {
+      const key = alias.trim().toLowerCase();
+      if (!key) return;
+      const teams = names.get(key) || new Set<string>();
+      teams.add(eligibleTeams.get(player.team.toLowerCase()) || player.team);
+      names.set(key, teams);
+    }));
+    return names;
+  }, [eligibleRoster, eligibleTeams]);
+  const findPlayerTeam = (name: string) => {
+    const teams = rosterTeamsByName.get(name.trim().toLowerCase());
+    return teams?.size === 1 ? teams.values().next().value : undefined;
+  };
 
   // 4. Dynamic Columns state
   const [columns, setColumns] = useState<ColumnConfig[]>([
@@ -385,25 +278,18 @@ export const PlayerInputPanel: React.FC<PlayerInputPanelProps> = ({
   // Load existing daily stats match record if it exists
   const loadExistingDailyStats = React.useCallback(() => {
     const periodKey = statsMode === "week" ? selectedWeek : statsMode === "tournament" ? "TOURNAMENT" : selectedDate;
-    if (!selectedLeague || !periodKey) {
+    if (!selectedLeague || !periodKey || periodMatches.length === 0) {
       setFlatPlayers([]);
       setExistingRecordId(undefined);
       return;
     }
 
     const foundDailyMatch = dailyStats.find(m => {
-      if ((m.league || "").toLowerCase().trim() !== selectedLeague.toLowerCase().trim()) {
-        return false;
-      }
-      // A Group Stage and a Grand Final/Survival Stage/LCQ record can otherwise fall on the exact
-      // same calendar date/week - without checking stage too, loading one would silently load (and
-      // then overwrite on save) the wrong stage's record.
-      if (!!m.isGrandFinal !== isGrandFinal || !!m.isSurvivalStage !== isSurvivalStage || !!m.isLastChanceQualifier !== isLastChanceQualifier) {
-        return false;
-      }
-      if (statsMode === "week") return m.matchCode === dailyWeekMatchCode(selectedWeek);
-      if (statsMode === "tournament") return m.matchCode === "DAILY_" + stageCodePrefix + "TOURNAMENT";
-      return m.date === selectedDate;
+      if (!sameLeague(m.league, selectedLeague) || playerStatsStageKey(m) !== stageKey) return false;
+      const code = playerStatsPeriodCode(m);
+      if (statsMode === "week") return code === selectedWeek.replace(/\s+/g, "").toUpperCase();
+      if (statsMode === "tournament") return code === "TOURNAMENT";
+      return code !== "TOURNAMENT" && !code.startsWith("WEEK") && m.date === selectedDate;
     });
 
     setExistingRecordId(foundDailyMatch?.id);
@@ -465,12 +351,12 @@ export const PlayerInputPanel: React.FC<PlayerInputPanelProps> = ({
       setFlatPlayers(initialPlayers);
       setStatusMsg(null);
     }
-  }, [selectedLeague, selectedDate, selectedWeek, statsMode, dailyStats, isGrandFinal, isSurvivalStage, isLastChanceQualifier]);
+  }, [selectedLeague, selectedDate, selectedWeek, statsMode, dailyStats, stageKey, periodMatches.length]);
 
   // Load whenever selected league, day/week mode, the chosen period, or the chosen stage changes
   useEffect(() => {
     loadExistingDailyStats();
-  }, [selectedLeague, selectedDate, selectedWeek, statsMode, dailyStats.length, isGrandFinal, isSurvivalStage, isLastChanceQualifier]);
+  }, [loadExistingDailyStats]);
 
   // Add Dynamic Column via Custom Inline Form
   const submitAddColumn = () => {
@@ -556,7 +442,7 @@ export const PlayerInputPanel: React.FC<PlayerInputPanelProps> = ({
       const next = [...prev];
       const updated = { ...next[idx], [field]: value };
       if (field === "name") {
-        const matchedTeam = nameToTeamMap[value.trim().toLowerCase()];
+        const matchedTeam = findPlayerTeam(value);
         if (matchedTeam) updated.team = matchedTeam;
       }
       next[idx] = updated;
@@ -625,7 +511,7 @@ export const PlayerInputPanel: React.FC<PlayerInputPanelProps> = ({
 
           if (targetCol.key === "name") {
             targetRow.name = value;
-            const matchedTeam = nameToTeamMap[value.trim().toLowerCase()];
+            const matchedTeam = findPlayerTeam(value);
             if (matchedTeam) targetRow.team = matchedTeam;
           } else if (targetCol.key === "team") {
             targetRow.team = value;
@@ -650,22 +536,24 @@ export const PlayerInputPanel: React.FC<PlayerInputPanelProps> = ({
       alert("Please select a tournament!");
       return;
     }
-    if (statsMode === "week" ? !selectedWeek : statsMode === "day" ? !selectedDate : false) {
-      alert(statsMode === "week" ? "Please select a week!" : "Please select a date!");
+    if (periodMatches.length === 0) {
+      setStatusMsg({ type: "error", text: "Select a stage and period with a recorded match." });
       return;
     }
 
-    // Every player name entered here must exist in the Squad Roster for this league - stats are
-    // meaningless (and can't be cross-referenced) for a name that isn't a registered roster player.
-    const invalidNames = Array.from(new Set(
-      flatPlayers
-        .map(p => p.name.trim())
-        .filter(name => name && !rosterNamesForLeague.has(name.toLowerCase()))
-    ));
-    if (invalidNames.length > 0) {
+    const players = flatPlayers.filter(player => player.name.trim());
+    if (players.length === 0) {
+      setStatusMsg({ type: "error", text: "Add at least one player before saving." });
+      return;
+    }
+    const invalidPlayers = players.filter(player => {
+      const team = eligibleTeams.get(canonicalizeTeam(player.team).toLowerCase());
+      return !team || !rosterTeamsByName.get(player.name.trim().toLowerCase())?.has(team);
+    });
+    if (invalidPlayers.length > 0) {
       setStatusMsg({
         type: "error",
-        text: `The following player names were not found in the Squad Roster for "${finalLeagueName}": ${invalidNames.join(", ")}. Add or fix these player names in the Squad Roster menu before saving.`
+        text: `These players must be on the roster of a team that played in this period: ${invalidPlayers.map(player => player.name.trim()).join(", ")}.`
       });
       return;
     }
@@ -674,25 +562,21 @@ export const PlayerInputPanel: React.FC<PlayerInputPanelProps> = ({
     setStatusMsg(null);
 
     try {
-      // 1. Group the flat list of players by their team value - skipping any row nobody typed a
-      // name into. The invalidNames check above only rejects a NON-empty unregistered name, so a
-      // still-blank row (e.g. the single default row this form always starts a fresh period with,
-      // or an "Add Player" row added and then left empty) would otherwise get saved as a real
-      // player with an empty name, polluting Player Stats/Comparisons with a ghost entry.
-      const playersByTeam: Record<string, DailyPlayer[]> = {};
-      flatPlayers.filter(p => p.name.trim().length > 0).forEach(p => {
-        const tName = canonicalizeTeam((p.team || "Independent").trim());
-        if (!playersByTeam[tName]) {
-          playersByTeam[tName] = [];
+      const playersByTeam = new Map<string, DailyPlayer[]>();
+      players.forEach(p => {
+        const tName = eligibleTeams.get(canonicalizeTeam(p.team).toLowerCase())!;
+        if (!playersByTeam.has(tName)) {
+          playersByTeam.set(tName, []);
         }
-        playersByTeam[tName].push(p);
+        playersByTeam.get(tName)!.push(p);
       });
 
       // 2. Map grouped teams to Team[] array
-      const savedTeams: Team[] = Object.entries(playersByTeam).map(([teamName, players]) => {
+      const savedTeams: Team[] = Array.from(playersByTeam, ([teamName, players]) => {
         let teamTotalElims = 0;
         let teamTotalPlacements = 0;
         let teamTotalWwcd = 0;
+        const teamRoster = eligibleRoster.filter(player => player.team.toLowerCase() === teamName.toLowerCase());
 
         const mappedPlayers = players.map(p => {
           const playerElims = Number(p.stats["elims"]) || 0;
@@ -703,8 +587,10 @@ export const PlayerInputPanel: React.FC<PlayerInputPanelProps> = ({
           teamTotalPlacements += playerPlacements;
           teamTotalWwcd += playerWwcd;
 
+          const identity = matchRosterPlayer(p.name, teamName, teamRoster);
           const playerObj: any = {
-            name: canonicalizePlayer(p.name.trim(), teamName),
+            name: identity.name,
+            ...(identity.careerId && linkedCareerIds.has(identity.careerId) && { careerId: identity.careerId }),
             role: "Player",
             elims: playerElims,
             placementPoints: playerPlacements,
@@ -743,12 +629,14 @@ export const PlayerInputPanel: React.FC<PlayerInputPanelProps> = ({
         id: existingRecordId,
         league: finalLeagueName,
         date: statsMode === "week" ? selectedWeek : statsMode === "tournament" ? "Sepanjang Turnamen" : selectedDate,
-        matchCode: statsMode === "week" ? dailyWeekMatchCode(selectedWeek) : statsMode === "tournament" ? ("DAILY_" + stageCodePrefix + "TOURNAMENT") : ("DAILY_" + stageCodePrefix + selectedDate.replace(/-/g, "")),
+        matchCode: codePrefix + (statsMode === "week" ? selectedWeek.replace(/\s+/g, "").toUpperCase()
+          : statsMode === "tournament" ? "TOURNAMENT" : selectedDate.replace(/-/g, "")),
         teams: savedTeams,
         customColumns: columns,
-        isGrandFinal,
-        isSurvivalStage,
-        isLastChanceQualifier
+        stage: stageMatch?.stage && { stageId: stageMatch.stage.stageId, stageName: stageMatch.stage.stageName },
+        isGrandFinal: stageMatch?.isGrandFinal,
+        isSurvivalStage: stageMatch?.isSurvivalStage,
+        isLastChanceQualifier: stageMatch?.isLastChanceQualifier
       };
 
       await onSaveDailyStats(dailyStatsRecord);
@@ -780,90 +668,45 @@ export const PlayerInputPanel: React.FC<PlayerInputPanelProps> = ({
   };
 
   return (
-    <div className="space-y-6 animate-fadeIn font-mono">
+    <div className="player-entry space-y-4 animate-fadeIn">
       <datalist id="pip-roster-names">
         {rosterNameOptions.map(name => (
           <option key={name} value={name} />
         ))}
       </datalist>
       <datalist id="pip-team-names">
-        {teamListForLeague.map(name => (
+        {[...eligibleTeams.values()].sort().map(name => (
           <option key={name} value={name} />
         ))}
       </datalist>
 
-      {/* HEADER SECTION */}
-      <div className={`p-6 rounded-2xl shadow-xl transition-all ${isDarkMode ? "bg-slate-900/50" : "bg-white border border-slate-200"}`}>
-        <div className="border-b pb-4 border-slate-800">
-          <h2 className={`text-lg font-bold font-display uppercase tracking-tight ${isDarkMode ? "text-slate-100" : "text-slate-900"}`}>
-            ADD NEW PLAYER DATA
-          </h2>
+      <div className="entry-panel space-y-4">
+        <div className="entry-heading">
+          <h2 className="dashboard-section-title">Add Player Stats</h2>
         </div>
-      </div>
-
-      {/* SELECTION FLOW CARD */}
-      <div className={`p-5 rounded-2xl space-y-4 transition-all ${
-        isDarkMode ? "bg-slate-900/40" : "bg-white border border-slate-200 shadow-sm"
-      }`}>
-        <h3 className="text-xs font-extrabold uppercase text-amber-500 flex items-center gap-2">
+        <h3 className="entry-section-title flex items-center gap-2">
           <Layers className="w-4 h-4" />
-          Select tournament
+          Select a Tournament
         </h3>
 
         {leagues.length === 0 ? (
           <div className="p-4 bg-amber-500/10 border border-amber-500/20 rounded-xl text-amber-500 text-xs">
-            ⚠️ <strong>Notice:</strong> No match data has been imported yet. Please import a Match Log first in the <strong>"Import Match Log"</strong> tab so tournaments and dates can be synced automatically.
+            Add a match result under <strong>Admin › Match Results</strong> to make its tournament and date available.
           </div>
         ) : (
           <>
-          {/* Match Stage - same idea as Add Match Data's own Match Stage bar: which stage this
-              day/week/tournament-wide record's numbers belong to, so Player Stats can later show
-              e.g. Grand Final MVP separately from the regular Group Stage numbers. Picking a stage
-              here also re-scopes the Date/Week list below to that stage's own match dates. */}
-          <div className="space-y-1.5">
-            <label className="text-[10px] text-slate-400 font-bold uppercase block">Match Stage:</label>
-            <div className="flex flex-wrap items-center gap-1.5">
-              {([
-                ["group", "Group Stage"],
-                ["survival", "Survival Stage"],
-                ["lcq", "Last Chance Qualifier"],
-                ["final", "Grand Final"]
-              ] as const).map(([key, label]) => {
-                const isActive = key === "group" ? (!isGrandFinal && !isSurvivalStage && !isLastChanceQualifier)
-                  : key === "survival" ? isSurvivalStage
-                  : key === "lcq" ? isLastChanceQualifier
-                  : isGrandFinal;
-                const activeClass = key === "survival" ? "bg-teal-500 border-teal-500 text-slate-950"
-                  : key === "lcq" ? "bg-indigo-500 border-indigo-500 text-slate-950"
-                  : key === "final" ? "bg-amber-500 border-amber-500 text-slate-950"
-                  : isDarkMode ? "bg-slate-700 border-slate-600 text-slate-100" : "bg-slate-300 border-slate-300 text-slate-900";
-                return (
-                  <button
-                    key={key}
-                    type="button"
-                    onClick={() => {
-                      setIsGrandFinal(key === "final");
-                      setIsSurvivalStage(key === "survival");
-                      setIsLastChanceQualifier(key === "lcq");
-                    }}
-                    className={`px-3 py-1.5 rounded-lg text-[10px] font-mono font-bold uppercase tracking-wide transition-all cursor-pointer border ${
-                      isActive ? activeClass : isDarkMode ? "bg-slate-900 border-slate-800 text-slate-400 hover:text-white" : "bg-white border-slate-200 text-slate-600 hover:text-slate-900"
-                    }`}
-                  >
-                    {label}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
             {/* League Select */}
             <div className="space-y-1.5">
               <label className="text-[10px] text-slate-400 font-bold uppercase block">1. Select League / Tournament:</label>
               <select
+                aria-label="Tournament"
                 value={selectedLeague}
-                onChange={(e) => setSelectedLeague(e.target.value)}
+                onChange={event => {
+                  pendingPresetPeriodRef.current = null;
+                  setStageChoice("");
+                  setSelectedLeague(event.target.value);
+                }}
                 className={`w-full rounded-lg p-2.5 text-xs font-mono font-bold focus:ring-1 focus:ring-amber-500 cursor-pointer ${
                   isDarkMode ? "bg-slate-950 border-slate-800 text-white" : "bg-slate-50 border-slate-300 text-slate-900"
                 }`}
@@ -875,11 +718,24 @@ export const PlayerInputPanel: React.FC<PlayerInputPanelProps> = ({
               </select>
             </div>
 
+            <label className="entry-field">
+              2. Match Stage
+              <select
+                aria-label="Match Stage"
+                value={stageMatch ? stageKey : ""}
+                disabled={availableStages.length === 0}
+                onChange={event => setStageChoice(event.target.value)}
+              >
+                {!stageMatch && <option value="">{availableStages.length ? "Select a stage" : "No recorded matches"}</option>}
+                {availableStages.map(stage => <option key={stage.key} value={stage.key}>{stage.label}</option>)}
+              </select>
+            </label>
+
             {/* Date/Week Dropdown strictly from match logs */}
             <div className="space-y-1.5">
               <div className="flex items-center justify-between gap-2">
                 <label className="text-[10px] text-slate-400 font-bold uppercase block">
-                  2. {statsMode === "tournament" ? "Sepanjang Turnamen" : `Select Match ${statsMode === "week" ? "Week" : "Date"}:`}
+                  3. {statsMode === "tournament" ? "Full Stage" : `Select Match ${statsMode === "week" ? "Week" : "Date"}`}
                 </label>
                 {[dayStatsEnabled, weekStatsEnabled, tournamentStatsEnabled].filter(Boolean).length > 1 && (
                   <div className="flex gap-1 shrink-0">
@@ -913,7 +769,7 @@ export const PlayerInputPanel: React.FC<PlayerInputPanelProps> = ({
                           statsMode === "tournament" ? "bg-amber-500 text-slate-950" : "bg-slate-850 text-slate-400"
                         }`}
                       >
-                        Sepanjang Turnamen
+                        Full Stage
                       </button>
                     )}
                   </div>
@@ -921,11 +777,12 @@ export const PlayerInputPanel: React.FC<PlayerInputPanelProps> = ({
               </div>
               {statsMode === "tournament" ? (
                 <div className="p-2.5 bg-slate-950/20 border border-dashed border-slate-800 rounded-lg text-slate-500 text-xs italic">
-                  Data akan disimpan sebagai satu rekap total untuk seluruh turnamen ini, tanpa dipecah per hari/minggu.
+                  These stats are saved as a single total for the selected stage.
                 </div>
               ) : statsMode === "week" ? (
                 availableWeeks.length > 0 ? (
                   <select
+                    aria-label="Match Week"
                     value={selectedWeek}
                     onChange={(e) => setSelectedWeek(e.target.value)}
                     className={`w-full rounded-lg p-2.5 text-xs font-mono font-bold focus:ring-1 focus:ring-amber-500 cursor-pointer ${
@@ -939,11 +796,12 @@ export const PlayerInputPanel: React.FC<PlayerInputPanelProps> = ({
                   </select>
                 ) : (
                   <div className="p-2.5 bg-slate-950/20 border border-dashed border-slate-800 rounded-lg text-slate-500 text-xs italic">
-                    {selectedLeague ? "No Week detected (matchCode doesn't contain a Week yet) for this tournament." : "Please select a tournament first."}
+                    {stageMatch ? "No match weeks recorded for this stage." : "Select a stage with recorded matches."}
                   </div>
                 )
               ) : availableDates.length > 0 ? (
                 <select
+                  aria-label="Match Date"
                   value={selectedDate}
                   onChange={(e) => setSelectedDate(e.target.value)}
                   className={`w-full rounded-lg p-2.5 text-xs font-mono font-bold focus:ring-1 focus:ring-amber-500 cursor-pointer ${
@@ -957,7 +815,7 @@ export const PlayerInputPanel: React.FC<PlayerInputPanelProps> = ({
                 </select>
               ) : (
                 <div className="p-2.5 bg-slate-950/20 border border-dashed border-slate-800 rounded-lg text-slate-500 text-xs italic">
-                  {selectedLeague ? "No match dates found for this tournament in the Match Log." : "Please select a tournament first."}
+                  {stageMatch ? "No match dates recorded for this stage." : "Select a stage with recorded matches."}
                 </div>
               )}
             </div>
@@ -996,16 +854,15 @@ export const PlayerInputPanel: React.FC<PlayerInputPanelProps> = ({
                   onChange={(e) => handleTogglePlayerStatsGranularity("playerStatsTournamentEnabled", e.target.checked)}
                   className="w-4 h-4 accent-amber-500 cursor-pointer shrink-0"
                 />
-                <span className="text-[10px] font-mono font-bold text-slate-300 uppercase">Sepanjang Turnamen</span>
+                <span className="text-[10px] font-mono font-bold text-slate-300 uppercase">Full Stage</span>
               </label>
             </div>
-            <p className="text-[9px] text-slate-500 normal-case">Enable Per Day and/or Per Week for data with clean date/week granularity. Enable "Sepanjang Turnamen" for old/legacy data that should just be recorded as one total for the whole tournament.</p>
           </div>
         )}
       </div>
 
       {/* SPREADSHEET */}
-      {selectedLeague && (statsMode === "week" ? selectedWeek : statsMode === "tournament" ? true : selectedDate) && (
+      {periodMatches.length > 0 && (
         <div className="space-y-4">
           <div className={`p-5 rounded-2xl space-y-5 border transition-all ${
             isDarkMode ? "bg-slate-950 border-slate-850" : "bg-white border-slate-200 shadow-sm"
@@ -1192,9 +1049,9 @@ export const PlayerInputPanel: React.FC<PlayerInputPanelProps> = ({
                                   onPaste={(e) => handlePasteGrid(e, idx, "name")}
                                   placeholder="Player..."
                                   list="pip-roster-names"
-                                  title={p.name.trim() && !rosterNamesForLeague.has(p.name.trim().toLowerCase()) ? "This name was not found in the Squad Roster for this league" : undefined}
+                                  title={p.name.trim() && !rosterTeamsByName.has(p.name.trim().toLowerCase()) ? "This player is not on the roster of a team that played in this period" : undefined}
                                   className={`w-full rounded p-1 text-xs font-bold border focus:outline-none focus:ring-1 focus:ring-amber-500 ${
-                                    p.name.trim() && !rosterNamesForLeague.has(p.name.trim().toLowerCase())
+                                    p.name.trim() && !rosterTeamsByName.has(p.name.trim().toLowerCase())
                                       ? "border-red-500/60 bg-red-950/10 text-red-400"
                                       : isDarkMode ? "bg-slate-900 border-slate-800 text-white" : "bg-slate-50 border-slate-200 text-slate-900"
                                   }`}

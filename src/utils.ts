@@ -1,4 +1,14 @@
-import { Match } from "./types";
+import { Match, ScheduleEntry } from "./types";
+import type { TournamentStage } from "./tournamentStages";
+import { rosterCareerId, type CareerRosterRecord } from "./playerCareer";
+
+export function getMatchScheduleKey(entry: Match | ScheduleEntry): string {
+  const league = entry.league?.trim().toLowerCase() || "";
+  const date = "scheduledAt" in entry ? isoToGmt7Parts(entry.scheduledAt)?.date || "" : entry.date;
+  return JSON.stringify(entry.stage
+    ? [league, date, entry.stage.stageId, entry.stage.lobbyId, entry.matchCode.trim().toLowerCase(), entry.gameNo?.trim() || "1"]
+    : [league, date]);
+}
 
 // Displays a stored date as DD-MM-YYYY (the convention used everywhere on this site), matching
 // how the native date input (AddMatchForm) already renders under an id-ID/en-GB locale. Only
@@ -144,7 +154,7 @@ export const remapPlayerCustomKeys = (p: any, customColumns?: { key: string; lab
 // Returns null when no week is encoded (not every league uses a week structure).
 export const getMatchWeekLabel = (match: Match): string | null => {
   const code = (match.matchCode || "").toUpperCase();
-  const weekMatch = code.match(/W(\d+)/);
+  const weekMatch = code.match(/W(?:EEK\s*)?(\d+)/);
   return weekMatch ? `Week ${weekMatch[1]}` : null;
 };
 
@@ -154,7 +164,7 @@ export const getMatchWeekLabel = (match: Match): string | null => {
 // reading as "Day 1"). Returns null when the matchCode doesn't encode a day number at all.
 export const parseMatchCodeDayLabel = (matchCode?: string | null): string | null => {
   const code = (matchCode || "").toUpperCase();
-  const weekMatch = code.match(/W(\d+)/);
+  const weekMatch = code.match(/W(?:EEK\s*)?(\d+)/);
   const dayMatch = code.match(/\bD(\d+)\b/) || code.match(/D(\d+)/) || code.match(/DAY\s*(\d+)/);
   if (weekMatch && dayMatch) return `Week ${weekMatch[1]} - Day ${dayMatch[1]}`;
   if (dayMatch) return `Day ${dayMatch[1]}`;
@@ -190,6 +200,9 @@ export const getTournamentTeamList = (preset: any): string[] => {
     groupKeys.forEach(k => {
       teamNames.push(...(preset[k] || "").split("\n").map((t: string) => t.trim()).filter(Boolean));
     });
+  }
+  for (const stage of (preset.stages ?? []) as TournamentStage[]) {
+    for (const lobby of stage.lobbies) teamNames.push(...lobby.teams);
   }
   return Array.from(new Set(teamNames));
 };
@@ -307,18 +320,24 @@ export const canonicalizeTeamAcrossTournaments = (
 // Falls back to a synthetic identity (id = the trimmed input) when no roster entry matches at
 // all - e.g. a typo, or the roster hasn't been filled in yet - so that data still shows up as its
 // own person instead of being silently dropped.
-export interface RosterPlayerLike {
-  id?: string;
+export interface RosterPlayerLike extends CareerRosterRecord {
   name: string;
   team?: string;
   previousNames?: string[];
+}
+
+interface ResolvedPlayer {
+  id: string;
+  name: string;
+  careerId?: string;
+  careerName?: string;
 }
 
 export const matchRosterPlayer = (
   rawName: string,
   teamName: string,
   rosterForLeague: RosterPlayerLike[]
-): { id: string; name: string } => {
+): ResolvedPlayer => {
   const trimmed = (rawName || "").trim();
   if (!trimmed) return { id: "", name: "" };
   const lower = trimmed.toLowerCase();
@@ -330,15 +349,36 @@ export const matchRosterPlayer = (
   );
 
   if (matches.length === 0) return { id: trimmed, name: trimmed };
-  if (matches.length === 1) {
-    const only = matches[0];
-    return { id: only.id || only.name.trim(), name: only.name.trim() };
-  }
-
   const teamMatch = matches.find(r => (r.team || "").trim().toLowerCase() === teamLower);
   const chosen = teamMatch || matches[0];
-  return { id: chosen.id || chosen.name.trim(), name: chosen.name.trim() };
+  return { id: chosen.id || chosen.name.trim(), name: chosen.name.trim(), careerId: rosterCareerId(chosen) };
 };
+
+export function createPlayerIdentityResolver(roster: (RosterPlayerLike & { league: string })[]) {
+  const byLeague = new Map<string, RosterPlayerLike[]>();
+  const linked = new Set(roster.map(player => player.playerIdentity).filter(Boolean));
+  const currentNames = new Map<string, RosterPlayerLike>();
+  for (const player of roster) {
+    const league = (player.league || "").trim().toLowerCase();
+    const list = byLeague.get(league) ?? [];
+    list.push(player);
+    byLeague.set(league, list);
+    const identity = rosterCareerId(player);
+    if (!identity || !linked.has(identity)) continue;
+    const previous = currentNames.get(identity);
+    if (!previous || (player.createdAt || "") >= (previous.createdAt || "")) currentNames.set(identity, player);
+  }
+  return (rawName: string, league: string, team: string, recordedCareerId?: string): ResolvedPlayer => {
+    const player = matchRosterPlayer(rawName, team, byLeague.get(league.trim().toLowerCase()) ?? []);
+    const careerId = player.careerId && linked.has(player.careerId) ? player.careerId : recordedCareerId;
+    return {
+      ...player,
+      id: careerId || player.id,
+      careerId,
+      careerName: careerId ? currentNames.get(careerId)?.name : undefined
+    };
+  };
+}
 
 export interface LeagueRankStanding {
   team: string;
@@ -354,16 +394,18 @@ export interface LeagueRankStanding {
 // (placement + kills + bonus, summed across that week's matches), and that weekly RANK itself
 // (not the raw points) is converted into "League Points" via a tournament-specific table.
 // League Points accumulate across weeks, separately from the raw/overall standings total -
-// used e.g. to seed a team's Bonus Point going into the Grand Final.
+// Can be used to seed a team's Grand Finals Starting Bonus.
 export const calculateLeagueRankStandings = (
   matches: Match[],
   leagueName: string,
   pointsTable: number[],
   tiebreaker: "WWCD-PlacementPoint-Kill" | "WWCD-Kill-PlacementPoint" = "WWCD-PlacementPoint-Kill",
-  canonicalizeName: (rawName: string) => string = (n) => n.trim()
+  canonicalizeName: (rawName: string) => string = (n) => n.trim(),
+  stageId?: string
 ): LeagueRankStanding[] => {
   const relevantMatches = matches.filter(m =>
-    !m.isDailyStats && !m.isGrandFinal && m.league === leagueName && getMatchWeekLabel(m) !== null
+    !m.isDailyStats && !m.isGrandFinal && m.league === leagueName && getMatchWeekLabel(m) !== null &&
+    (stageId ? m.stage?.stageId === stageId : !m.stage)
   );
 
   const byWeek: Record<string, Match[]> = {};
@@ -431,62 +473,6 @@ export const calculateLeagueRankStandings = (
   });
 };
 
-// Ranks teams within just the Survival Stage or Last Chance Qualifier matches of one league (same
-// points-then-WWCD-then-tiebreaker order as Tournament Standings' own table), so the confirmed top
-// N teams there can be carried straight into the next stage's team list instead of an admin
-// re-typing them from the Standings screen by hand.
-export const calculateStageStandingsOrder = (
-  matches: Match[],
-  leagueName: string,
-  stage: "survival" | "lcq",
-  tiebreaker: "WWCD-PlacementPoint-Kill" | "WWCD-Kill-PlacementPoint" = "WWCD-PlacementPoint-Kill",
-  canonicalizeName: (rawName: string) => string = (n) => n.trim()
-): string[] => {
-  const relevantMatches = matches.filter(m =>
-    !m.isDailyStats && m.league === leagueName &&
-    (stage === "survival" ? m.isSurvivalStage : m.isLastChanceQualifier)
-  );
-
-  const teamAgg: Record<string, {
-    totalPoints: number;
-    wwcdCount: number;
-    placementPoints: number;
-    eliminationPoints: number;
-    matchesPlayed: number;
-  }> = {};
-
-  relevantMatches.forEach(m => {
-    m.teams.forEach(t => {
-      const name = canonicalizeName(t.name.trim());
-      if (!name) return;
-      if (!teamAgg[name]) {
-        teamAgg[name] = { totalPoints: 0, wwcdCount: 0, placementPoints: 0, eliminationPoints: 0, matchesPlayed: 0 };
-      }
-      const stats = teamAgg[name];
-      stats.totalPoints += Number(t.totalPoints) || 0;
-      stats.wwcdCount += t.placement === 1 ? 1 : 0;
-      stats.placementPoints += Number(t.placementPoints) || 0;
-      stats.eliminationPoints += Number(t.eliminationPoints) || 0;
-      stats.matchesPlayed += 1;
-    });
-  });
-
-  return Object.entries(teamAgg)
-    .sort(([, a], [, b]) => {
-      if (b.totalPoints !== a.totalPoints) return b.totalPoints - a.totalPoints;
-      if (b.wwcdCount !== a.wwcdCount) return b.wwcdCount - a.wwcdCount;
-      if (tiebreaker === "WWCD-PlacementPoint-Kill") {
-        if (b.placementPoints !== a.placementPoints) return b.placementPoints - a.placementPoints;
-        if (b.eliminationPoints !== a.eliminationPoints) return b.eliminationPoints - a.eliminationPoints;
-      } else {
-        if (b.eliminationPoints !== a.eliminationPoints) return b.eliminationPoints - a.eliminationPoints;
-        if (b.placementPoints !== a.placementPoints) return b.placementPoints - a.placementPoints;
-      }
-      return a.matchesPlayed - b.matchesPlayed;
-    })
-    .map(([name]) => name);
-};
-
 export interface TournamentFinalRank {
   team: string;
   rank: number;
@@ -503,11 +489,13 @@ export const calculateTournamentFinalStanding = (
   matches: Match[],
   leagueName: string,
   canonicalizeName: (rawName: string) => string,
-  grandFinalBonusByTeam?: Record<string, number>
+  grandFinalBonusByTeam?: Record<string, number>,
+  stageId?: string
 ): TournamentFinalRank[] => {
-  const relevant = matches.filter(m => !m.isDailyStats && sameLeague(m.league, leagueName));
+  const relevant = matches.filter(m => !m.isDailyStats && sameLeague(m.league, leagueName) &&
+    (!stageId || m.stage?.stageId === stageId));
   const hasGrandFinal = relevant.some(m => m.isGrandFinal);
-  const scoped = relevant.filter(m => hasGrandFinal
+  const scoped = stageId ? relevant : relevant.filter(m => hasGrandFinal
     ? !!m.isGrandFinal
     : (!m.isGrandFinal && !m.isSurvivalStage && !m.isLastChanceQualifier));
 
@@ -592,7 +580,7 @@ export const calculatePmgcRaceStandings = (
   contributing.forEach(preset => {
     const canonicalizeName = (raw: string) => canonicalizeTeamAcrossTournaments(raw, preset, globalAliasMap);
     const pointsTable: number[] = preset.pmgcRacePointsTable || [];
-    const standing = calculateTournamentFinalStanding(matches, preset.name, canonicalizeName, preset.grandFinalBonusByTeam);
+    const standing = calculateTournamentFinalStanding(matches, preset.name, canonicalizeName, preset.grandFinalBonusByTeam, preset.pmgcRaceStageId);
 
     standing.forEach(({ team, rank }) => {
       const points = pointsTable[rank - 1] || 0;
@@ -604,16 +592,3 @@ export const calculatePmgcRaceStandings = (
 
   return Object.values(teamTotals).sort((a, b) => b.pmgcPoints - a.pmgcPoints);
 };
-
-// Fisher-Yates shuffle, used to randomize the order advancing teams get carried into the next
-// stage's team list - their Survival Stage/LCQ standing rank shouldn't leak into the next lobby's
-// seed order.
-export const shuffleArray = <T,>(arr: T[]): T[] => {
-  const result = [...arr];
-  for (let i = result.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [result[i], result[j]] = [result[j], result[i]];
-  }
-  return result;
-};
-

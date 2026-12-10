@@ -1,6 +1,6 @@
 import React, { useState, useMemo } from "react";
 import { Match } from "../types";
-import { matchRosterPlayer, remapPlayerCustomKeys, buildGlobalTeamAliasMap, canonicalizeTeamAcrossTournaments } from "../utils";
+import { createPlayerIdentityResolver, remapPlayerCustomKeys, buildGlobalTeamAliasMap, canonicalizeTeamAcrossTournaments } from "../utils";
 import { RosterPlayer } from "./RosterManager";
 import { Crown, Swords } from "lucide-react";
 
@@ -51,22 +51,7 @@ export const HeadToHead: React.FC<HeadToHeadProps> = ({ matches, isDarkMode, tou
   // it belongs to - reconciling a registered previous nickname back to their current name, and
   // disambiguating two different roster players who share a name (e.g. two players both going by
   // "Shiro" on different teams) by team, so their stats never merge into one person.
-  const rosterByLeague = useMemo(() => {
-    const map: Record<string, RosterPlayer[]> = {};
-    (roster || []).forEach((r) => {
-      const key = (r.league || "").trim().toLowerCase();
-      if (!map[key]) map[key] = [];
-      map[key].push(r);
-    });
-    return map;
-  }, [roster]);
-
-  const canonicalizePlayerForMatch = React.useCallback((rawName: string, leagueName: string, teamName: string) => {
-    const trimmed = (rawName || "").trim();
-    const rosterForLeague = rosterByLeague[(leagueName || "").trim().toLowerCase()];
-    if (!rosterForLeague) return { id: trimmed, name: trimmed };
-    return matchRosterPlayer(trimmed, teamName, rosterForLeague);
-  }, [rosterByLeague]);
+  const canonicalizePlayerForMatch = useMemo(() => createPlayerIdentityResolver(roster || []), [roster]);
 
   // Process overall stats of players. WWCD is a team-level outcome (everyone on the winning squad
   // gets it, regardless of their own individual play), so it's not very telling as a player-vs-
@@ -92,7 +77,7 @@ export const HeadToHead: React.FC<HeadToHeadProps> = ({ matches, isDarkMode, tou
       // per-player fields instead of one match/placement per Team entry.
       (m.teams || []).forEach((t) => {
         (t.players || []).forEach((rawP) => {
-          const identity = canonicalizePlayerForMatch(rawP.name.trim(), m.league || "", t.name || "");
+          const identity = canonicalizePlayerForMatch(rawP.name, m.league || "", t.name || "", rawP.careerId);
           if (!identity.id) return;
 
           // A manually-added custom column (e.g. typing "Assist" in Player Input Panel's "+ Add
@@ -104,7 +89,7 @@ export const HeadToHead: React.FC<HeadToHeadProps> = ({ matches, isDarkMode, tou
           if (!list[identity.id]) {
             list[identity.id] = {
               id: identity.id,
-              name: identity.name,
+              name: selectedLeague === "ALL" ? identity.careerName || identity.name : identity.name,
               teamName: t.name || "",
               role: p.role || "PLAYER",
               matches: 0,
