@@ -7,6 +7,26 @@ export interface StageLobby {
   invitedTeams?: string[];
 }
 
+export interface DrawGroup {
+  id: "A" | "B" | "C";
+  name: string;
+  teams: string[];
+}
+
+export const groupDrawTeamLimit = 8;
+
+export function createDrawGroups(): DrawGroup[] {
+  return (["A", "B", "C"] as const).map(letter => ({ id: letter, name: `Group ${letter}`, teams: [] }));
+}
+
+export function drawMatchups(groups: DrawGroup[]): StageLobby[] {
+  return groups.flatMap((group, index) => groups.slice(index + 1).map(opponent => ({
+    id: `draw-${group.id}-${opponent.id}`,
+    name: `${group.name} vs ${opponent.name}`,
+    teams: [...group.teams, ...opponent.teams].map(team => team.trim()).filter(Boolean)
+  })));
+}
+
 export interface QualificationRange {
   from: number;
   to: number;
@@ -26,6 +46,7 @@ export interface TournamentStage {
   name: string;
   kind: StageKind;
   lobbies: StageLobby[];
+  drawGroups?: DrawGroup[];
   note?: string;
   qualification?: StageQualification;
 }
@@ -51,6 +72,9 @@ type GroupField = `group${GroupLetter}Text${"" | "_w2" | "_w3"}`;
 type SavedLineups = Partial<Record<GroupField, string>> & {
   id: string;
   format?: string;
+  activeWeek?: string;
+  stages?: TournamentStage[];
+  stageSettingsSaved?: boolean;
   teams16Text?: string;
   survivalStageTeamsText?: string;
   lastChanceQualifierTeamsText?: string;
@@ -66,6 +90,12 @@ export function savedLineupNames(text?: string, placeholder?: string) {
   return (text || "").split("\n")
     .map(team => team.trim())
     .filter((team, index) => team && (placeholder === undefined || team !== `${placeholder} ${index + 1}`));
+}
+
+export function configuredTournamentStages(tournament: SavedLineups): TournamentStage[] {
+  return tournament.stageSettingsSaved || tournament.stages?.length
+    ? tournament.stages ?? []
+    : stagesFromSavedLineups(tournament);
 }
 
 export function stagesFromSavedLineups(tournament: SavedLineups): TournamentStage[] {
@@ -86,6 +116,14 @@ export function stagesFromSavedLineups(tournament: SavedLineups): TournamentStag
       const groups = new Map(letters.map(group => [
         group, savedLineupNames(getGroupTextForWeek(tournament, group, week), `Group ${group} Team`)
       ] as const));
+      if (!fiveGroups) {
+        const drawGroups = createDrawGroups().map(group => ({ ...group, teams: groups.get(group.id) ?? [] }));
+        const unique = new Set(drawGroups.flatMap(group => group.teams.map(team => team.toLowerCase())));
+        if (drawGroups.every(group => group.teams.length === groupDrawTeamLimit) && unique.size === 24) {
+          stages.push({ id: `${tournament.id}-group-week-${week}`, name: `League Week ${week}`, kind: "group", drawGroups, lobbies: drawMatchups(drawGroups) });
+          return [];
+        }
+      }
       const populatedRotations = rotations.filter(rotation => rotation.every(group => groups.get(group)?.length));
       return populatedRotations
         .map(rotation => ({
@@ -104,7 +142,9 @@ export function stagesFromSavedLineups(tournament: SavedLineups): TournamentStag
     addStage("group", "Group Stage", (["A", "B"] as const).map(group => ({
       id: group.toLowerCase(),
       name: `Group ${group}`,
-      teams: savedLineupNames(getGroupTextForWeek(tournament, group, "1"), `Group ${group} Team`)
+      teams: [tournament.activeWeek ?? "1", "1", "2", "3"]
+        .map(week => savedLineupNames(getGroupTextForWeek(tournament, group, week), `Group ${group} Team`))
+        .find(teams => teams.length > 0) ?? []
     })));
   } else {
     addStage("group", "Group Stage", [mainLobby(savedLineupNames(tournament.teams16Text, "Team"))]);

@@ -496,9 +496,7 @@ export const TournamentStandings: React.FC<TournamentStandingsProps> = ({ matche
     let champion: string | null = null;
     let championAtGameIndex: number | null = null;
     const eligibleTeams = new Set<string>();
-    // Which game each team's total first met/passed the Match Point target - shown on its "Match
-    // Point" badge (e.g. "M13") so viewers can see when a team actually hit the threshold, not just
-    // that it currently has.
+    // The match in which each team first reached the Match Point target.
     const eligibleSinceGame: Record<string, number> = {};
 
     grandFinalGameKeys.forEach((key, idx) => {
@@ -635,9 +633,9 @@ export const TournamentStandings: React.FC<TournamentStandingsProps> = ({ matche
                   </select>
                 </label>
                 {selectedStage && selectedStage.lobbies.size > 1 && (
-                  <label>Group
-                    <select aria-label="Lobby" value={selectedLobbyId} onChange={event => setSelectedLobbyId(event.target.value)}>
-                      <option value="">All groups</option>
+                  <label>{configuredStage?.drawGroups ? "Matchup" : "Group"}
+                    <select aria-label={configuredStage?.drawGroups ? "Matchup" : "Group"} value={selectedLobbyId} onChange={event => setSelectedLobbyId(event.target.value)}>
+                      <option value="">{configuredStage?.drawGroups ? "All matchups" : "All groups"}</option>
                       {[...selectedStage.lobbies].map(([id, name]) => <option key={id} value={id}>{name}</option>)}
                     </select>
                   </label>
@@ -1011,8 +1009,8 @@ export const TournamentStandings: React.FC<TournamentStandingsProps> = ({ matche
                                 </span>
                               )}
                               {viewMode === "final" && smashRuleState?.eligibleTeams.has(team.name) && team.name !== smashRuleState.champion && (
-                                <span className="px-1.5 py-0.5 rounded bg-amber-500/10 border border-amber-500/30 text-amber-500 text-[8px] font-black uppercase tracking-wider whitespace-nowrap">
-                                  ⚡ Match Point{smashRuleState.eligibleSinceGame[team.name] ? ` (M${smashRuleState.eligibleSinceGame[team.name]})` : ""}
+                                <span title="Match Point" className="px-1.5 py-0.5 rounded bg-amber-500/10 border border-amber-500/30 text-amber-500 text-[8px] font-black tracking-wider whitespace-nowrap">
+                                  MP{smashRuleState.eligibleSinceGame[team.name] ? `: Match ${smashRuleState.eligibleSinceGame[team.name]}` : ""}
                                 </span>
                               )}
                             </span>

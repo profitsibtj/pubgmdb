@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { countTournamentTeams, inferStageKind, type QualificationRange, type StageLobby, type StageQualification, type TournamentStage } from "../tournamentStages";
+import { countTournamentTeams, createDrawGroups, drawMatchups, groupDrawTeamLimit, inferStageKind, type DrawGroup, type QualificationRange, type StageLobby, type StageQualification, type TournamentStage } from "../tournamentStages";
 import { newRosterPlayers, rosterNameKey } from "../rosterImport";
 import { TeamNameFields } from "./TeamNameFields";
 import { TeamRosterSetup, type PreparedRoster } from "./TeamRosterSetup";
@@ -16,12 +16,60 @@ interface Props {
 
 const newLobby = (): StageLobby => ({ id: crypto.randomUUID(), name: "Main Lobby", teams: [] });
 
+function SwapDrawTeams({ groups, onChange }: { groups: DrawGroup[]; onChange: (groups: DrawGroup[]) => void }) {
+  const [firstKey, setFirstKey] = useState("");
+  const [secondKey, setSecondKey] = useState("");
+  const slots = groups.flatMap(group => group.teams.flatMap((name, index) => name.trim() ? [{
+    key: `${group.id}-${index}`, group, name, index
+  }] : []));
+  const first = slots.find(slot => slot.key === firstKey);
+  const second = slots.find(slot => slot.key === secondKey);
+  if (slots.length < 2) return null;
+  return (
+    <details className="advanced-match-settings">
+      <summary>Swap Teams</summary>
+      <div className="stage-actions">
+        <label>First team
+          <select value={first?.key ?? ""} onChange={event => {
+            setFirstKey(event.target.value);
+            setSecondKey("");
+          }}>
+            <option value="">Select a team</option>
+            {slots.map(slot => <option value={slot.key} key={slot.key}>{slot.name} · {slot.group.name}</option>)}
+          </select>
+        </label>
+        <label>Second team
+          <select value={second?.key ?? ""} disabled={!first} onChange={event => setSecondKey(event.target.value)}>
+            <option value="">Select a team</option>
+            {slots.filter(slot => slot.group.id !== first?.group.id).map(slot => (
+              <option value={slot.key} key={slot.key}>{slot.name} · {slot.group.name}</option>
+            ))}
+          </select>
+        </label>
+        <button type="button" className="site-button" disabled={!first || !second} onClick={() => {
+          if (!first || !second) return;
+          onChange(groups.map(group => ({
+            ...group,
+            teams: group.teams.map((name, index) => {
+              if (group.id === first.group.id && index === first.index) return second.name;
+              if (group.id === second.group.id && index === second.index) return first.name;
+              return name;
+            })
+          })));
+          setFirstKey("");
+          setSecondKey("");
+        }}>Swap Teams</button>
+      </div>
+    </details>
+  );
+}
+
 function QualificationSettings({ stage, stages, onChange }: {
   stage: TournamentStage;
   stages: TournamentStage[];
   onChange: (qualification: StageQualification) => void;
 }) {
-  const config = stage.qualification ?? { perGroup: stage.lobbies.length > 1, ranges: [] };
+  const config = stage.qualification ?? { perGroup: !stage.drawGroups && stage.lobbies.length > 1, ranges: [] };
   const destinations = stages.filter(option => option.id !== stage.id && option.name.trim());
   const changeRange = (index: number, updates: Partial<QualificationRange>) => onChange({
     ...config, ranges: config.ranges.map((range, i) => i === index ? { ...range, ...updates } : range)
@@ -30,7 +78,7 @@ function QualificationSettings({ stage, stages, onChange }: {
     <details className="advanced-match-settings">
       <summary>Qualification</summary>
       <div className="advanced-match-content">
-        {stage.lobbies.length > 1 && (
+        {!stage.drawGroups && stage.lobbies.length > 1 && (
           <label className="entry-field">
             Qualification ranking
             <select value={config.perGroup ? "group" : "stage"} onChange={event => onChange({
@@ -111,7 +159,9 @@ export function TournamentStageSettings({ stages, onApply, tournament, teamNames
   const [stageId, setStageId] = useState("");
   const [lobbyId, setLobbyId] = useState("");
   const stage: TournamentStage | undefined = draft.find(item => item.id === stageId) || draft[0];
-  const lobby: StageLobby | undefined = stage?.lobbies.find(item => item.id === lobbyId) || stage?.lobbies[0];
+  const editableGroups = stage?.drawGroups ?? stage?.lobbies ?? [];
+  const lobby: StageLobby | undefined = editableGroups.find(item => item.id === lobbyId) || editableGroups[0];
+  const lineupLimit = stage?.drawGroups ? groupDrawTeamLimit : 16;
   const tournamentTeams = countTournamentTeams(draft);
   const lobbyTeams = [...new Set((lobby?.teams || []).map(team => team.trim()).filter(Boolean))];
   const invited = new Set((lobby?.invitedTeams || []).map(team => team.toLowerCase()));
@@ -131,6 +181,7 @@ export function TournamentStageSettings({ stages, onApply, tournament, teamNames
   const rosterChanges = Array.from<[string, PreparedRoster]>(pendingRosters.entries()).filter(([key]) => lineupNames.has(key));
 
   const stageKindForSave = (item: TournamentStage) => {
+    if (item.drawGroups) return "group";
     const saved = stages.find(previous => previous.id === item.id);
     return saved && saved.name.trim().toLowerCase() === item.name.trim().toLowerCase()
       ? saved.kind : inferStageKind(item.name) ?? item.kind;
@@ -141,16 +192,24 @@ export function TournamentStageSettings({ stages, onApply, tournament, teamNames
     setDraft(draft.map(stage => stage.id === id ? { ...stage, ...update } : stage));
   };
 
-  const updateLobby = (stage: TournamentStage, id: string, update: Partial<StageLobby>) => {
+  const updateLobby = (stage: TournamentStage, id: string, update: Partial<Omit<StageLobby, "id">>) => {
+    if (stage.drawGroups) {
+      updateDraw(stage, stage.drawGroups.map(group => group.id === id ? { ...group, ...update } : group));
+      return;
+    }
     updateStage(stage.id, { lobbies: stage.lobbies.map(lobby => lobby.id === id ? { ...lobby, ...update } : lobby) });
+  };
+
+  const updateDraw = (stage: TournamentStage, drawGroups: DrawGroup[]) => {
+    updateStage(stage.id, { drawGroups, lobbies: drawMatchups(drawGroups) });
   };
 
   const queueTeam = (team: string, prepared: PreparedRoster) => {
     if (!stage || !lobby) return false;
     const key = rosterNameKey(team);
     const isInLineup = lobbyTeams.some(name => rosterNameKey(name) === key);
-    if (!isInLineup && lobbyTeams.length >= 16) {
-      setMessage("This lineup already has 16 teams.");
+    if (!isInLineup && lobbyTeams.length >= lineupLimit) {
+      setMessage(`This lineup already has ${lineupLimit} teams.`);
       return false;
     }
     const nextRosters = new Map<string, PreparedRoster>(rosterChanges);
@@ -178,6 +237,13 @@ export function TournamentStageSettings({ stages, onApply, tournament, teamNames
   const apply = async () => {
     const cleaned = draft.map(stage => {
       const name = stage.name.trim();
+      if (stage.drawGroups) {
+        const drawGroups = stage.drawGroups.map(group => ({
+          ...group,
+          teams: group.teams.map(team => team.trim()).filter(Boolean)
+        }));
+        return { ...stage, name, kind: stageKindForSave(stage), drawGroups, lobbies: drawMatchups(drawGroups) };
+      }
       return {
         ...stage,
         name,
@@ -200,6 +266,18 @@ export function TournamentStageSettings({ stages, onApply, tournament, teamNames
       return;
     }
     for (const stage of cleaned) {
+      if (stage.drawGroups) {
+        const unevenGroup = stage.drawGroups.find(group => group.teams.length !== groupDrawTeamLimit);
+        if (unevenGroup) {
+          setMessage(`${stage.name} / ${unevenGroup.name} needs ${groupDrawTeamLimit} teams.`);
+          return;
+        }
+        const drawnTeams = stage.drawGroups.flatMap(group => group.teams.map(rosterNameKey));
+        if (new Set(drawnTeams).size !== drawnTeams.length) {
+          setMessage(`${stage.name}: assign each team to one draw group.`);
+          return;
+        }
+      }
       const ranges = [...(stage.qualification?.ranges ?? [])].sort((a, b) => a.from - b.from);
       for (const [index, range] of ranges.entries()) {
         if (!Number.isSafeInteger(range.from) || !Number.isSafeInteger(range.to) ||
@@ -248,13 +326,26 @@ export function TournamentStageSettings({ stages, onApply, tournament, teamNames
               ? <p>{tournamentTeams} {tournamentTeams === 1 ? "team" : "unique teams"} across all stage lineups</p>
               : <p>Add a stage to enter its team lineup.</p>}
           </div>
-          <button type="button" className="site-button" onClick={() => {
-            const id = crypto.randomUUID();
-            setDraft([...draft, { id, name: "", kind: "custom", lobbies: [newLobby()] }]);
-            setStageId(id);
-            setLobbyId("");
-            setMessage("");
-          }}>Add Stage</button>
+          <div className="stage-actions">
+            <button type="button" className="site-button" onClick={() => {
+              const id = crypto.randomUUID();
+              setDraft([...draft, { id, name: "", kind: "custom", lobbies: [newLobby()] }]);
+              setStageId(id);
+              setLobbyId("");
+              setMessage("");
+            }}>Add Stage</button>
+            <button type="button" className="site-button" onClick={() => {
+              const id = crypto.randomUUID();
+              const previousDraw = [...draft].reverse().find(item => item.drawGroups);
+              const week = Math.max(0, ...draft.map(item => Number(/^League Week (\d+)$/i.exec(item.name.trim())?.[1] || 0))) + 1;
+              const drawGroups = previousDraw?.drawGroups ?? createDrawGroups();
+              setDraft([...draft, { id, name: `League Week ${week}`, kind: "group", drawGroups, lobbies: drawMatchups(drawGroups) }]);
+              setStageId(id);
+              setLobbyId("");
+              setEditingTeamKey("");
+              setMessage(previousDraw ? `Teams copied from ${previousDraw.name}. Update the groups for Week ${week}.` : "");
+            }}>Add Group Draw</button>
+          </div>
         </div>
 
         {stage && (
@@ -279,21 +370,38 @@ export function TournamentStageSettings({ stages, onApply, tournament, teamNames
             {stage.note && <p>{stage.note}</p>}
             <QualificationSettings stage={stage} stages={draft} onChange={qualification => updateStage(stage.id, { qualification })} />
             {lobby && (
-              <section className="stage-lineup" aria-label="Stage lineup">
-                {stage.lobbies.length > 1 && (
+              <section className="stage-lineup" aria-label={stage.drawGroups ? "Group draw" : "Stage lineup"}>
+                {stage.drawGroups && (
+                  <>
+                    <h4>Group Draw</h4>
+                    <p className="entry-hint">Enter eight teams per group. You can paste one team per line into the team fields.</p>
+                    <p className="entry-hint">Matchups · {stage.lobbies.map(matchup => `${matchup.name} (${matchup.teams.length}/16)`).join(" · ")}</p>
+                    <div key={stage.id}>
+                      <SwapDrawTeams groups={stage.drawGroups} onChange={groups => updateDraw(stage, groups)} />
+                    </div>
+                  </>
+                )}
+                {editableGroups.length > 1 && (
                   <div className="stage-actions">
                     <label>Group
-                      <select aria-label="Group to edit" value={lobby.id} onChange={event => setLobbyId(event.target.value)}>
-                        {stage.lobbies.map((item, index) => <option key={item.id} value={item.id}>{item.name || `Group ${index + 1}`}</option>)}
+                      <select aria-label="Group to edit" value={lobby.id} onChange={event => {
+                        setLobbyId(event.target.value);
+                        setEditingTeamKey("");
+                      }}>
+                        {editableGroups.map((item, index) => <option key={item.id} value={item.id}>{item.name || `Group ${index + 1}`}</option>)}
                       </select>
                     </label>
-                    <label>Group name<input aria-label="Group name" value={lobby.name} onChange={event => updateLobby(stage, lobby.id, { name: event.target.value })} /></label>
-                    <button type="button" className="site-button" onClick={() => {
-                      updateStage(stage.id, { lobbies: stage.lobbies.filter(item => item.id !== lobby.id) });
-                    }}>Remove Group</button>
+                    {!stage.drawGroups && (
+                      <>
+                        <label>Group name<input aria-label="Group name" value={lobby.name} onChange={event => updateLobby(stage, lobby.id, { name: event.target.value })} /></label>
+                        <button type="button" className="site-button" onClick={() => {
+                          updateStage(stage.id, { lobbies: stage.lobbies.filter(item => item.id !== lobby.id) });
+                        }}>Remove Group</button>
+                      </>
+                    )}
                   </div>
                 )}
-                <h4>Teams <span className="entry-hint">({lobby.teams.filter(team => team.trim()).length}/16)</span></h4>
+                <h4>Teams <span className="entry-hint">({lobby.teams.filter(team => team.trim()).length}/{lineupLimit})</span></h4>
                 <div key={`${stage.id}-${lobby.id}-${editingTeam || ""}`}>
                   <TeamRosterSetup
                     tournament={tournament}
@@ -308,6 +416,7 @@ export function TournamentStageSettings({ stages, onApply, tournament, teamNames
                 </div>
                 <TeamNameFields
                   names={lobby.teams}
+                  slots={stage.drawGroups ? groupDrawTeamLimit : undefined}
                   onChange={teams => updateLobby(stage, lobby.id, { teams })}
                   suggestionsId={suggestionsId}
                   teamAction={name => {
@@ -343,7 +452,7 @@ export function TournamentStageSettings({ stages, onApply, tournament, teamNames
                     </div>
                   </details>
                 )}
-                <button type="button" className="site-button justify-self-start" onClick={() => {
+                {!stage.drawGroups && <button type="button" className="site-button justify-self-start" onClick={() => {
                   const groups = stage.lobbies.map(item =>
                     stage.lobbies.length === 1 && item.name === "Main Lobby" ? { ...item, name: "Group 1" } : item
                   );
@@ -352,7 +461,7 @@ export function TournamentStageSettings({ stages, onApply, tournament, teamNames
                   const added = { ...newLobby(), name: `Group ${number}` };
                   updateStage(stage.id, { lobbies: [...groups, added] });
                   setLobbyId(added.id);
-                }}>Add Group</button>
+                }}>Add Group</button>}
               </section>
             )}
           </section>

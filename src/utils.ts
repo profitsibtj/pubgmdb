@@ -150,11 +150,11 @@ export const remapPlayerCustomKeys = (p: any, customColumns?: { key: string; lab
   return remapped;
 };
 
-// Pulls just the Week number out of a matchCode, e.g. "W2D3" -> "Week 2".
-// Returns null when no week is encoded (not every league uses a week structure).
+// A weekly draw has its own stage. Older matches identify the week in their match code.
 export const getMatchWeekLabel = (match: Match): string | null => {
+  const drawWeek = match.stage?.stageName.match(/^League Week (\d+)$/i);
   const code = (match.matchCode || "").toUpperCase();
-  const weekMatch = code.match(/W(?:EEK\s*)?(\d+)/);
+  const weekMatch = drawWeek ?? code.match(/W(?:EEK\s*)?(\d+)/);
   return weekMatch ? `Week ${weekMatch[1]}` : null;
 };
 

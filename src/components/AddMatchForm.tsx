@@ -5,7 +5,7 @@ import { TeamNameFields } from "./TeamNameFields";
 import { GrandFinalBonusSource, TournamentScoringSettings, type TournamentScoringOptions } from "./TournamentScoringSettings";
 import { TournamentStageSettings } from "./TournamentStageSettings";
 import type { RosterPlayer } from "./RosterManager";
-import { getGroupTextForWeek, matchStageLabel, savedLineupNames, stagesFromSavedLineups, type MatchStage, type TournamentStage } from "../tournamentStages";
+import { configuredTournamentStages, getGroupTextForWeek, matchStageLabel, savedLineupNames, type MatchStage, type TournamentStage } from "../tournamentStages";
 import { calculatePlacementPoints, calculateLeagueRankStandings, canonicalizeTeamName, canonicalCustomKey, looksLikeTimeValue, gmt7ToIso, isoToGmt7Parts, formatDateDMY } from "../utils";
 import {
   Plus, Trash2, RefreshCw, Save, GripVertical,
@@ -188,6 +188,7 @@ export const AddMatchForm: React.FC<AddMatchFormProps> = ({
     activeMatchup: string;
     activeGroup: string;
     activeWeek?: string; // "1" | "2" | "3"
+    stageSettingsSaved?: boolean;
     tiebreaker?: "WWCD-PlacementPoint-Kill" | "WWCD-Kill-PlacementPoint";
     // Manual "this is the current/featured tournament" flag, set by an admin (not date-based) -
     // used to auto-select and badge this league across Match Standings, Player Stats, Squad
@@ -289,15 +290,16 @@ export const AddMatchForm: React.FC<AddMatchFormProps> = ({
       setIsRenaming(false);
     }
   };
-  const configuredStages = activeTournament?.stages ?? [];
   const stagesForEditing = useMemo(() => {
     if (!activeTournament) return [];
-    return activeTournament.stages ?? stagesFromSavedLineups(activeTournament);
+    return configuredTournamentStages(activeTournament);
   }, [activeTournament]);
+  const configuredStages = stagesForEditing;
   const selectedStage = configuredStages.find(stage => stage.id === selectedStageId);
   const selectedLobby = selectedStage?.lobbies.find(lobby => lobby.id === selectedLobbyId);
   const useConfiguredStage = Boolean(loadedStage || (
-    !editingMatch && !editingSchedule && !forceFullResultMode && activeTournament?.stages !== undefined
+    !editingMatch && !editingSchedule && !forceFullResultMode && activeTournament &&
+    (activeTournament.stages !== undefined || configuredStages.length > 0)
   ));
   const stageSnapshot = loadedStage ?? (useConfiguredStage && selectedStage && selectedLobby ? {
     stageId: selectedStage.id,
@@ -518,7 +520,7 @@ export const AddMatchForm: React.FC<AddMatchFormProps> = ({
     [...new Set(stagesForEditing.flatMap(stage => stage.lobbies.flatMap(lobby => lobby.teams)))].sort(),
   [stagesForEditing]);
   const historicalTeams = useMemo(() => [...new Set([
-    ...tournaments.flatMap(tournament => (tournament.stages ?? stagesFromSavedLineups(tournament))
+    ...tournaments.flatMap(tournament => configuredTournamentStages(tournament)
       .flatMap(stage => stage.lobbies.flatMap(lobby => lobby.teams))),
     ...matches.flatMap(match => match.teams.map(team => team.name)),
     ...roster.map(player => player.team)
@@ -552,9 +554,9 @@ export const AddMatchForm: React.FC<AddMatchFormProps> = ({
             </select>
           </label>
           {selectedStage && selectedStage.lobbies.length > 1 && (
-            <label>Group
-              <select aria-label="Group" value={selectedLobbyId} onChange={event => setSelectedLobbyId(event.target.value)}>
-                <option value="">Select a group</option>
+            <label>{selectedStage.drawGroups ? "Matchup" : "Group"}
+              <select aria-label={selectedStage.drawGroups ? "Matchup" : "Group"} value={selectedLobbyId} onChange={event => setSelectedLobbyId(event.target.value)}>
+                <option value="">{selectedStage.drawGroups ? "Select a matchup" : "Select a group"}</option>
                 {selectedStage.lobbies.map(lobby => <option key={lobby.id} value={lobby.id}>{lobby.name}</option>)}
               </select>
             </label>
@@ -1184,7 +1186,7 @@ export const AddMatchForm: React.FC<AddMatchFormProps> = ({
                     if (!onSaveRosterPlayers) throw new Error("Roster editing is unavailable here.");
                     await onSaveRosterPlayers(players);
                   }
-                  updateActiveTournament({ stages });
+                  updateActiveTournament({ stages, stageSettingsSaved: true });
                 }}
                 suggestionsId="known-tournament-teams"
               />
